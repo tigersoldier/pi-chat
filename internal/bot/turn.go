@@ -3,6 +3,7 @@ package bot
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -86,7 +87,19 @@ func (s *boundedIDSet) Len() int { return len(s.ids) }
 // slotPollInterval covers the window in which the thread's turn slot is held
 // but no turn state is published yet: runTurn takes the slot before it
 // publishes its reservation, and releases it after clearing the state.
-const slotPollInterval = 20 * time.Millisecond
+const (
+	slotPollInterval = 20 * time.Millisecond
+	// queuePollInterval is how often a waiting prompt re-reads the running
+	// turn's activity. The turn itself wakes the wait immediately when it ends;
+	// this timer only decides when waiting has stopped making progress.
+	queuePollInterval = 250 * time.Millisecond
+	// toolTimeoutGrace lets the tool report its own timeout before a queued
+	// prompt treats the turn as stuck.
+	toolTimeoutGrace = 5 * time.Second
+	// maxToolTimeoutSeconds bounds an explicit tool timeout so a malformed or
+	// extreme argument cannot overflow a Duration or park a waiter forever.
+	maxToolTimeoutSeconds = 7 * 24 * 60 * 60
+)
 
 // busyTurnError is a request that could not get its thread's turn slot within
 // the admission budget. Nothing was sent to pi, so it is an answered refusal
@@ -112,59 +125,71 @@ func busyErrorFor(active *turnState) error {
 	return &busyTurnError{summary: summary}
 }
 
-// acquireSlot takes the thread's turn slot, waiting at most until the request's
-// admission deadline. It returns with the slot held.
-func (th *thread) acquireSlot(ctx context.Context, deadline time.Time) error {
+// acquireSlot takes the thread's turn slot. Waiting is governed by the running
+// turn's progress: a streaming model or a tool inside its own timeout keeps the
+// wait alive, while a silent turn past its budget is answered instead.
+func (th *thread) acquireSlot(ctx context.Context, idleWait time.Duration) error {
 	for {
 		if th.turnMu.TryLock() {
 			return nil
 		}
-		if err := th.awaitSlot(ctx, deadline); err != nil {
+		if err := th.awaitSlot(ctx, idleWait); err != nil {
 			return err
 		}
 	}
 }
 
 // awaitSlot waits once for the thread's turn slot to change hands: the running
-// turn finished, the slot is between turns, or the admission budget ran out. A
+// turn finished, the slot is between turns, or its progress budget ran out. A
 // nil error means the caller should try the slot again.
-func (th *thread) awaitSlot(ctx context.Context, deadline time.Time) error {
-	remaining := time.Until(deadline)
-	if remaining <= 0 {
-		return busyErrorFor(th.cur.Load())
-	}
+func (th *thread) awaitSlot(ctx context.Context, idleWait time.Duration) error {
 	active := th.cur.Load()
 	if active == nil {
 		// The slot is held without a published turn for the moment runTurn takes
 		// to publish or tear one down, so a short poll is the whole wait.
 		select {
-		case <-time.After(min(slotPollInterval, remaining)):
+		case <-time.After(slotPollInterval):
 			return nil
 		case <-ctx.Done():
 			return ctx.Err()
 		}
 	}
-	return th.waitForTurn(ctx, active, deadline)
+	return th.waitForTurn(ctx, active, idleWait)
 }
 
-// waitForTurn blocks until the given turn is no longer the thread's turn, or
-// the admission budget runs out. Waiting on a turn that never settles is how a
-// queued request disappears without a trace: past the budget the request is
-// answered instead of started (DESIGN.md §7).
-func (th *thread) waitForTurn(ctx context.Context, active *turnState, deadline time.Time) error {
-	remaining := time.Until(deadline)
-	if remaining <= 0 {
-		return busyErrorFor(active)
-	}
-	timer := time.NewTimer(remaining)
-	defer timer.Stop()
-	select {
-	case <-active.finishedCh:
-		return nil
-	case <-timer.C:
-		return busyErrorFor(active)
-	case <-ctx.Done():
-		return ctx.Err()
+// waitForTurn blocks until the running turn ends or stops making progress.
+// Streaming deltas and tool updates refresh the running turn's activity, and a
+// tool with an explicit timeout gets that timeout (+ a small grace) instead of
+// the default idle budget. Waiting on a silent turn forever is how a queued
+// request disappears without a trace; past its budget it is answered instead
+// of started (DESIGN.md §7).
+func (th *thread) waitForTurn(ctx context.Context, active *turnState, idleWait time.Duration) error {
+	ticker := time.NewTicker(queuePollInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-active.finishedCh:
+			return nil
+		default:
+		}
+		now := time.Now()
+		if !now.Before(active.admissionDeadline(now, idleWait)) {
+			// The turn may have finished between the checks above and the
+			// deadline test; prefer the finish over a boundary-time refusal.
+			select {
+			case <-active.finishedCh:
+				return nil
+			default:
+				return busyErrorFor(active)
+			}
+		}
+		select {
+		case <-active.finishedCh:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
 	}
 }
 
@@ -181,11 +206,10 @@ func (th *thread) runTurn(ctx context.Context, m Message, r Renderer) error {
 	held := false
 	waited := false
 	queuedReaction := false
-	// A queued prompt may wait, but not forever: a thread's slot is held for a
-	// whole turn, and a turn whose tool call never returns would otherwise
-	// swallow every later request in the thread without a trace (DESIGN.md §7).
-	// The budget is the admission wait the warm-session queue already uses.
-	deadline := time.Now().Add(th.b.queueWait())
+	// A queued prompt waits while the running turn is making progress. The
+	// budget is an inactivity budget, not a total wait: streaming output and
+	// tool updates refresh it, and an explicit tool timeout replaces it.
+	idleWait := th.b.queueWait()
 	for {
 		if !th.turnMu.TryLock() {
 			waited = true
@@ -193,7 +217,7 @@ func (th *thread) runTurn(ctx context.Context, m Message, r Renderer) error {
 				th.b.queueRequest(ctx, m)
 				queuedReaction = true
 			}
-			if err := th.awaitSlot(ctx, deadline); err != nil {
+			if err := th.awaitSlot(ctx, idleWait); err != nil {
 				if th.promotionAccepted(pending) {
 					return nil
 				}
@@ -230,7 +254,7 @@ func (th *thread) runTurn(ctx context.Context, m Message, r Renderer) error {
 			th.b.queueRequest(ctx, m)
 			queuedReaction = true
 		}
-		if err := th.waitForTurn(ctx, active, deadline); err != nil {
+		if err := th.waitForTurn(ctx, active, idleWait); err != nil {
 			if th.promotionAccepted(pending) {
 				return nil
 			}
@@ -320,10 +344,10 @@ func (th *thread) runTurn(ctx context.Context, m Message, r Renderer) error {
 		waited = true
 		held = false
 		th.turnMu.Unlock()
-		if err := th.waitForTurn(ctx, active, deadline); err != nil {
+		if err := th.waitForTurn(ctx, active, idleWait); err != nil {
 			return err
 		}
-		if err := th.acquireSlot(ctx, deadline); err != nil {
+		if err := th.acquireSlot(ctx, idleWait); err != nil {
 			return err
 		}
 		held = true
@@ -852,8 +876,9 @@ type turnState struct {
 	activeTasks            map[string]TaskProgress
 	progressStartsSent     map[string]bool
 	progressTaskOrder      []string
-	progressStepByTitle    map[string]string
+	progressStepByKey      map[string]string
 	progressStepBase       map[string]string
+	progressStepTimeout    map[string]time.Duration
 	progressStepCounts     map[string]int
 	progressStepActive     map[string]int
 	progressStepErrored    map[string]bool
@@ -862,6 +887,9 @@ type turnState struct {
 	toolTaskByCallID       map[string]string
 	runningTool            string // safe title of the open tool call, if any
 	runningToolCall        string // the call runningTool belongs to
+	runningToolTimeout     time.Duration
+	lastActivity           time.Time
+	toolDeadlines          map[string]time.Time
 	seenToolCalls          boundedIDSet
 	seenToolEnds           boundedIDSet
 	executedTool           bool // a tool ran in this response; survives markDone, reset by rearm
@@ -937,11 +965,14 @@ type turnState struct {
 func newTurnState() *turnState {
 	return &turnState{
 		activeTasks:         make(map[string]TaskProgress),
-		progressStepByTitle: make(map[string]string),
+		progressStepByKey:   make(map[string]string),
 		progressStepBase:    make(map[string]string),
+		progressStepTimeout: make(map[string]time.Duration),
 		progressStepCounts:  make(map[string]int),
 		progressStepActive:  make(map[string]int),
 		progressStepErrored: make(map[string]bool),
+		toolDeadlines:       make(map[string]time.Time),
+		lastActivity:        time.Now(),
 		firstTextCh:         make(chan struct{}),
 		workCh:              make(chan struct{}),
 		doneCh:              make(chan struct{}),
@@ -967,6 +998,8 @@ func (s *turnState) rearmForContinuation() {
 	// progress already published, and its tool events add to the same report.
 	s.runningTool = ""
 	s.runningToolCall = ""
+	s.runningToolTimeout = 0
+	s.lastActivity = time.Now()
 	s.seenToolCalls.Clear()
 	s.seenToolEnds.Clear()
 	s.executedTool = false
@@ -1052,11 +1085,14 @@ func (s *turnState) resetProgressTrackingLocked() {
 	clear(s.activeTasks)
 	s.progressStartsSent = nil
 	s.progressTaskOrder = nil
-	clear(s.progressStepByTitle)
+	clear(s.progressStepByKey)
 	clear(s.progressStepBase)
+	clear(s.progressStepTimeout)
 	clear(s.progressStepCounts)
 	clear(s.progressStepActive)
 	clear(s.progressStepErrored)
+	clear(s.toolDeadlines)
+	s.lastActivity = time.Now()
 	s.progressHiddenActions = 0
 	s.progressFallbackLogged = false
 	s.toolTaskByCallID = nil
@@ -1088,6 +1124,14 @@ func (s *turnState) feed(ev gwclient.Event, log *slog.Logger) bool {
 		}
 		s.lastEventSeq = ev.Seq
 		s.mu.Unlock()
+	}
+
+	switch ev.Type {
+	case "message_update", "message_start", "message_end",
+		"tool_execution_start", "tool_execution_update", "tool_execution_end",
+		"turn_start", "agent_start", "agent_end", "queue_update",
+		"auto_retry_start", "auto_retry_end", "compaction_end":
+		s.noteActivity()
 	}
 
 	switch ev.Type {
@@ -1230,8 +1274,9 @@ func (s *turnState) feed(ev gwclient.Event, log *slog.Logger) bool {
 func (s *turnState) recordToolTask(ev gwclient.Event, log *slog.Logger) {
 	s.finishMessageText()
 	var tool struct {
-		ToolCallID string `json:"toolCallId"`
-		ToolName   string `json:"toolName"`
+		ToolCallID string          `json:"toolCallId"`
+		ToolName   string          `json:"toolName"`
+		Args       json.RawMessage `json:"args"`
 	}
 	if err := ev.Unmarshal(&tool); err != nil {
 		return
@@ -1270,13 +1315,22 @@ func (s *turnState) recordToolTask(ev gwclient.Event, log *slog.Logger) {
 	if containsCredentialLikeText(title) {
 		title = "Using a tool"
 	}
+	timeout := toolTimeout(tool.Args)
+	now := time.Now()
+	s.lastActivity = now
+	if timeout > 0 {
+		s.toolDeadlines[callID] = now.Add(timeout)
+	}
 	s.runningTool, s.runningToolCall = title, callID
+	s.runningToolTimeout = timeout
 	s.rememberProgressTitleLocked(title)
 
 	// A repeated safe title is the same observed step, not a new one: keep one
 	// row, count the calls, and show the count so a long loop of one tool cannot
-	// fill the plan with identical rows (DESIGN.md §6).
-	stepID := s.progressStepByTitle[title]
+	// fill the plan with identical rows (DESIGN.md §6). A tool with a different
+	// explicit timeout is a different row because the card shows that timeout.
+	stepKey := progressStepKey(title, timeout)
+	stepID := s.progressStepByKey[stepKey]
 	stepTitle := title
 	if stepID != "" {
 		s.progressStepCounts[stepID]++
@@ -1285,14 +1339,17 @@ func (s *turnState) recordToolTask(ev gwclient.Event, log *slog.Logger) {
 		if base == "" {
 			base = title
 		}
-		stepTitle = progressStepTitle(base, s.progressStepCounts[stepID])
+		timeout = s.progressStepTimeout[stepID]
+		stepTitle = progressStepTitle(base, s.progressStepCounts[stepID], timeout)
 	} else if len(s.progressTaskOrder) < maxProgressReportTasks {
 		stepID = fmt.Sprintf("tool-step-%d", len(s.progressTaskOrder)+1)
 		s.progressTaskOrder = append(s.progressTaskOrder, stepID)
-		s.progressStepByTitle[title] = stepID
+		s.progressStepByKey[stepKey] = stepID
 		s.progressStepBase[stepID] = title
+		s.progressStepTimeout[stepID] = timeout
 		s.progressStepCounts[stepID] = 1
 		s.progressStepActive[stepID] = 1
+		stepTitle = progressStepTitle(title, 1, timeout)
 	} else {
 		stepID = progressOverflowTaskID
 		s.progressHiddenActions++
@@ -1376,6 +1433,8 @@ func (s *turnState) recordToolCompletion(ev gwclient.Event) {
 	}
 	s.executedTool = true
 	s.clearRunningToolLocked(callID)
+	delete(s.toolDeadlines, callID)
+	s.lastActivity = time.Now()
 	s.progressCompletedActionCount++
 	stepID := s.toolTaskByCallID[callID]
 	delete(s.toolTaskByCallID, callID)
@@ -1388,6 +1447,12 @@ func (s *turnState) recordToolCompletion(ev gwclient.Event) {
 			s.progressStepActive[stepID]--
 		}
 		if step, ok := s.activeTasks[stepID]; ok {
+			if stepID != progressOverflowTaskID {
+				base := s.progressStepBase[stepID]
+				if base != "" {
+					step.Title = progressStepTitle(base, s.progressStepCounts[stepID], s.progressStepTimeout[stepID])
+				}
+			}
 			// A grouped row stays in progress while another call with the same
 			// title is still running. Once the group is empty, any error in it
 			// wins, so a failed command is not hidden by later successes.
@@ -1419,6 +1484,7 @@ func (s *turnState) recordToolCompletion(ev gwclient.Event) {
 func (s *turnState) clearRunningToolLocked(callID string) {
 	if s.runningToolCall == callID {
 		s.runningTool, s.runningToolCall = "", ""
+		s.runningToolTimeout = 0
 	}
 }
 
@@ -1436,9 +1502,46 @@ func (s *turnState) runningSummary(now time.Time) string {
 		}
 	}
 	if s.runningTool != "" {
-		parts = append(parts, "currently "+strings.ToLower(s.runningTool))
+		tool := strings.ToLower(s.runningTool)
+		if s.runningToolTimeout > 0 {
+			tool += " with timeout " + formatToolTimeout(s.runningToolTimeout)
+		}
+		parts = append(parts, "currently "+tool)
 	}
 	return strings.Join(parts, ", ")
+}
+
+// noteActivity records that the turn is still making progress. Streaming text
+// and thinking deltas, tool updates and lifecycle events all refresh it; a
+// queued prompt computes its wait from this timestamp when no tool has an
+// explicit timeout.
+func (s *turnState) noteActivity() {
+	s.mu.Lock()
+	s.lastActivity = time.Now()
+	s.mu.Unlock()
+}
+
+// admissionDeadline is when a queued prompt may stop waiting for this turn.
+// A running tool with an explicit timeout gets that timeout plus a small grace
+// so the tool can report its own result first. Otherwise the default is an
+// inactivity budget: a streaming response keeps pushing the deadline forward.
+func (s *turnState) admissionDeadline(now time.Time, idleWait time.Duration) time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var deadline time.Time
+	for _, toolDeadline := range s.toolDeadlines {
+		if toolDeadline.After(deadline) {
+			deadline = toolDeadline
+		}
+	}
+	if !deadline.IsZero() {
+		return deadline.Add(toolTimeoutGrace)
+	}
+	last := s.lastActivity
+	if last.IsZero() {
+		last = now
+	}
+	return last.Add(idleWait)
 }
 
 func (s *turnState) markProgressStarted() {
@@ -1697,14 +1800,68 @@ func summarizeProgressMetrics(status TaskProgressStatus, actionCount int, elapse
 	return fmt.Sprintf("%s · %d %s · %s", label, actionCount, actionLabel, duration)
 }
 
-// progressStepTitle adds the count when one safe title covers several observed
-// calls. The base title is already bounded; leave room for the suffix so the
+// progressStepKey separates rows that share a title but have different explicit
+// tool timeouts, because the timeout is part of what the card shows.
+func progressStepKey(title string, timeout time.Duration) string {
+	return title + "\x00" + timeout.String()
+}
+
+// toolTimeout reads an optional tool timeout from the start event arguments.
+// Pi's bash tool specifies timeout in seconds; no timeout means the tool has no
+// deadline of its own, so the default inactivity budget applies.
+func toolTimeout(args json.RawMessage) time.Duration {
+	if len(args) == 0 {
+		return 0
+	}
+	var value struct {
+		Timeout float64 `json:"timeout"`
+	}
+	if err := json.Unmarshal(args, &value); err != nil {
+		return 0
+	}
+	if value.Timeout <= 0 || value.Timeout > maxToolTimeoutSeconds {
+		return 0
+	}
+	return time.Duration(value.Timeout * float64(time.Second))
+}
+
+// formatToolTimeout is the compact form shown beside a running tool.
+func formatToolTimeout(timeout time.Duration) string {
+	if timeout < time.Minute {
+		return timeout.String()
+	}
+	timeout = timeout.Round(time.Second)
+	hours := timeout / time.Hour
+	minutes := (timeout % time.Hour) / time.Minute
+	seconds := (timeout % time.Minute) / time.Second
+	switch {
+	case hours > 0 && minutes == 0 && seconds == 0:
+		return fmt.Sprintf("%dh", hours)
+	case hours > 0:
+		return fmt.Sprintf("%dh%dm", hours, minutes)
+	case seconds == 0:
+		return fmt.Sprintf("%dm", minutes)
+	default:
+		return fmt.Sprintf("%dm%ds", minutes, seconds)
+	}
+}
+
+// progressStepTitle adds the repeat count and an explicit tool timeout when
+// present. The base title is already bounded; leave room for the suffix so the
 // rendered task title stays within maxProgressTitleRunes.
-func progressStepTitle(title string, count int) string {
-	if count <= 1 {
+func progressStepTitle(title string, count int, timeout time.Duration) string {
+	var suffix string
+	switch {
+	case count > 1 && timeout > 0:
+		suffix = fmt.Sprintf(" (×%d, timeout %s)", count, formatToolTimeout(timeout))
+	case count > 1:
+		suffix = fmt.Sprintf(" (×%d)", count)
+	case timeout > 0:
+		suffix = " (timeout " + formatToolTimeout(timeout) + ")"
+	}
+	if suffix == "" {
 		return title
 	}
-	suffix := fmt.Sprintf(" (×%d)", count)
 	room := maxProgressTitleRunes - len([]rune(suffix))
 	if room < 1 {
 		room = 1

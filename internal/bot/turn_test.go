@@ -1693,13 +1693,114 @@ func TestProgressSummaryFormatsActionCountAndDuration(t *testing.T) {
 	}
 }
 
-func TestProgressStepTitleLeavesRoomForTheCount(t *testing.T) {
-	got := progressStepTitle(strings.Repeat("x", maxProgressTitleRunes), 12)
+func TestProgressStepTitleLeavesRoomForTheCountAndTimeout(t *testing.T) {
+	got := progressStepTitle(strings.Repeat("x", maxProgressTitleRunes), 12, 90*time.Second)
 	if runes := []rune(got); len(runes) > maxProgressTitleRunes {
 		t.Fatalf("grouped title has %d runes, want at most %d: %q", len(runes), maxProgressTitleRunes, got)
 	}
-	if !strings.HasSuffix(got, " (×12)") {
-		t.Fatalf("grouped title = %q, want the count suffix", got)
+	if !strings.HasSuffix(got, " (×12, timeout 1m30s)") {
+		t.Fatalf("grouped title = %q, want count and timeout suffix", got)
+	}
+}
+
+func TestToolTimeoutParsesArgs(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want time.Duration
+	}{
+		{"seconds", `{"timeout":30}`, 30 * time.Second},
+		{"fractional seconds", `{"timeout":0.5}`, 500 * time.Millisecond},
+		{"absent", `{"command":"sleep 1"}`, 0},
+		{"zero", `{"timeout":0}`, 0},
+		{"negative", `{"timeout":-1}`, 0},
+		{"wrong type", `{"timeout":"30"}`, 0},
+		{"too large", fmt.Sprintf(`{"timeout":%d}`, maxToolTimeoutSeconds+1), 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := toolTimeout(json.RawMessage(tc.raw)); got != tc.want {
+				t.Fatalf("toolTimeout(%s) = %v, want %v", tc.raw, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestToolTimeoutAppearsInTheProgressCard(t *testing.T) {
+	st := newTurnState()
+	st.feed(gatewayEvent(t, "tool_execution_start", map[string]any{
+		"toolCallId": "call-1",
+		"toolName":   "bash",
+		"args":       map[string]any{"command": "sleep 30", "timeout": 30},
+	}), discardLogger())
+
+	updates := st.takeTaskUpdates()
+	if len(updates) != 1 || updates[0].Title != "Running a command (timeout 30s)" {
+		t.Fatalf("task updates = %+v, want the tool timeout in the title", updates)
+	}
+}
+
+func TestMarkerTitleKeepsTheToolTimeout(t *testing.T) {
+	st := newTurnState()
+	log := discardLogger()
+	st.feed(textDelta(t, "[[slack-progress: Checking service logs]]"), log)
+	st.feed(gatewayEvent(t, "tool_execution_start", map[string]any{
+		"toolCallId": "call-1",
+		"toolName":   "bash",
+		"args":       map[string]any{"command": "sleep 30", "timeout": 30},
+	}), log)
+
+	updates := st.takeTaskUpdates()
+	if len(updates) != 1 || updates[0].Title != "Checking service logs (timeout 30s)" {
+		t.Fatalf("task updates = %+v, want the marker title plus timeout", updates)
+	}
+}
+
+func TestRepeatedToolTimeoutIsCountedInTheTitle(t *testing.T) {
+	st := newTurnState()
+	log := discardLogger()
+	st.feed(gatewayEvent(t, "tool_execution_start", map[string]any{
+		"toolCallId": "call-1",
+		"toolName":   "bash",
+		"args":       map[string]any{"command": "sleep 30", "timeout": 30},
+	}), log)
+	st.takeTaskUpdates()
+	st.feed(gatewayEvent(t, "tool_execution_start", map[string]any{
+		"toolCallId": "call-2",
+		"toolName":   "bash",
+		"args":       map[string]any{"command": "sleep 30", "timeout": 30},
+	}), log)
+
+	updates := st.takeTaskUpdates()
+	if summary, ok := lastProgressTask(updates, turnProgressTaskID); !ok || summary.Title != "Running a command (×2, timeout 30s)" {
+		t.Fatalf("summary = %+v, want the count and timeout", updates)
+	}
+}
+
+func TestDifferentToolTimeoutsAreSeparateProgressRows(t *testing.T) {
+	st := newTurnState()
+	log := discardLogger()
+	st.feed(gatewayEvent(t, "tool_execution_start", map[string]any{
+		"toolCallId": "call-1",
+		"toolName":   "bash",
+		"args":       map[string]any{"command": "sleep 30", "timeout": 30},
+	}), log)
+	st.takeTaskUpdates()
+	st.feed(gatewayEvent(t, "tool_execution_start", map[string]any{
+		"toolCallId": "call-2",
+		"toolName":   "bash",
+		"args":       map[string]any{"command": "sleep 60", "timeout": 60},
+	}), log)
+
+	updates := st.takeTaskUpdates()
+	if !st.progressPlanStarted {
+		t.Fatal("the second timeout did not promote the plan")
+	}
+	if step, ok := lastProgressTask(updates, "tool-step-1"); !ok || step.Title != "Running a command (timeout 30s)" {
+		t.Fatalf("first row = %+v, want its own timeout", updates)
+	}
+	if step, ok := lastProgressTask(updates, "tool-step-2"); !ok || step.Title != "Running a command (timeout 1m)" {
+		t.Fatalf("second row = %+v, want its own timeout", updates)
 	}
 }
 
@@ -2698,6 +2799,85 @@ func TestQueuedRequestIsAnsweredWhenTheTurnSlotNeverFrees(t *testing.T) {
 	}
 	if got := platform.startedRequests(); len(got) != 0 {
 		t.Errorf("started requests = %+v, want none for a refused request", got)
+	}
+}
+
+func TestAdmissionDeadlineUsesToolTimeout(t *testing.T) {
+	st := newTurnState()
+	now := time.Now()
+	st.mu.Lock()
+	st.lastActivity = now.Add(-time.Hour)
+	st.toolDeadlines["call-1"] = now.Add(300 * time.Second)
+	st.mu.Unlock()
+
+	want := now.Add(300*time.Second + toolTimeoutGrace)
+	if got := st.admissionDeadline(now, 2*time.Minute); !got.Equal(want) {
+		t.Fatalf("deadline = %v, want the tool timeout %v", got, want)
+	}
+}
+
+func TestAdmissionDeadlineRefreshesWithStreaming(t *testing.T) {
+	st := newTurnState()
+	st.mu.Lock()
+	st.lastActivity = time.Now().Add(-time.Hour)
+	st.mu.Unlock()
+	if deadline := st.admissionDeadline(time.Now(), 30*time.Second); deadline.After(time.Now()) {
+		t.Fatalf("stale-turn deadline = %v, want it already elapsed", deadline)
+	}
+
+	st.feed(textDelta(t, "still working"), discardLogger())
+	if deadline := st.admissionDeadline(time.Now(), 30*time.Second); deadline.Before(time.Now().Add(20 * time.Second)) {
+		t.Fatalf("streaming deadline = %v, want it refreshed by the delta", deadline)
+	}
+}
+
+func TestQueuedWaitUsesToolTimeoutInsteadOfDefault(t *testing.T) {
+	active := newTurnState()
+	active.feed(gatewayEvent(t, "tool_execution_start", map[string]any{
+		"toolCallId": "call-1",
+		"toolName":   "bash",
+		"args":       map[string]any{"command": "sleep 1", "timeout": 1},
+	}), discardLogger())
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- (&thread{}).waitForTurn(ctx, active, 50*time.Millisecond) }()
+	time.Sleep(200 * time.Millisecond)
+	active.finish()
+	if err := <-done; err != nil {
+		t.Fatalf("wait inside the tool timeout = %v, want it to keep waiting", err)
+	}
+}
+
+func TestQueuedWaitStaysAliveWhileTheModelStreams(t *testing.T) {
+	active := newTurnState()
+	delta := textDelta(t, "still working")
+	log := discardLogger()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	go func() {
+		for range 20 {
+			active.feed(delta, log)
+			time.Sleep(20 * time.Millisecond)
+		}
+		active.finish()
+	}()
+	if err := (&thread{}).waitForTurn(ctx, active, 50*time.Millisecond); err != nil {
+		t.Fatalf("wait while the model streamed = %v, want it to keep waiting", err)
+	}
+}
+
+func TestBusySummaryIncludesToolTimeout(t *testing.T) {
+	st := newTurnState()
+	st.feed(gatewayEvent(t, "tool_execution_start", map[string]any{
+		"toolCallId": "call-1",
+		"toolName":   "bash",
+		"args":       map[string]any{"command": "sleep 30", "timeout": 30},
+	}), discardLogger())
+	if got := st.runningSummary(time.Now()); !strings.Contains(got, "currently running a command with timeout 30s") {
+		t.Fatalf("busy summary = %q, want the tool timeout", got)
 	}
 }
 

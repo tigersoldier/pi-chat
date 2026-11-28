@@ -445,15 +445,17 @@ commands inside message threads** and its slash-command payload carries no `thre
    reacts `:eyes:` to an allowed mention or one-to-one DM; success replaces it with
    `:white_check_mark:`, failure with `:warning:`. An unallowed request gets `:shrug:`
    and a private refusal.
-9. **A request that has to wait for its thread's turn is bounded and answered.** One
+9. **A request waiting for its thread's turn watches the running turn's progress.** One
    turn owns a thread at a time, and the slot is held for the whole turn, so a second
-   request is queued (`:eyes:` → `:hourglass_flowing_sand:`) for at most
-   `concurrency.admission_wait_seconds`. If the running turn still has not ended by
-   then, the request is answered — how long that turn has been running, the tool call
-   it is waiting on, and `@pi /abort` — and the slot stays with the turn that owns it.
-   A turn can outlive any deadline the agent sets (a tool call that never returns is
-   enough), and an unbounded wait would swallow every later message in the thread
-   without a trace.
+   request is queued (`:eyes:` → `:hourglass_flowing_sand:`). Waiting is not a fixed
+   total: streaming text and thinking deltas, tool updates and lifecycle events refresh
+   an inactivity budget of `concurrency.admission_wait_seconds`; a running tool with an
+   explicit timeout substitutes that timeout (plus a small grace) for the default. If
+   the turn makes no progress for the applicable budget, the request is answered — how
+   long that turn has been running, the tool call it is waiting on, that tool's timeout
+   when specified, and `@pi /abort` — and the slot stays with the turn that owns it. A
+   tool that ignores its own timeout is enough to stall the turn, and an unbounded wait
+   would swallow every later message in the thread without a trace.
 
 What reaches a session, and what does not:
 
@@ -583,21 +585,25 @@ it is ready.
     reply is promoted to a plan report with one row per distinct safe title (at most 40 rows
     plus one aggregate row), each row carrying only a safe title and status. A title that
     repeats reuses its row and appends the count (`Running a command (×12)`), so a long loop
-    of one tool stays one row; a turn with only one distinct title keeps the compact rolling
-    card and is never promoted. The summary keeps reporting the number of returned tool
-    calls and elapsed time from the first observed agent/turn start (falling back to the
-    first tool start); errored calls count as executed actions. The expandable `details` of
-    the summary lists up to six unique safe action titles (at most 600 characters) and is
-    sent once, when the task completes. A repeated title reuses its row ID; a distinct title
-    gets the next ID. Progress markers at the start of an assistant message supply FIFO
-    custom titles for upcoming tool starts (max 80 characters each, with at most 64 titles
-    buffered); at most six safe titles are retained for details. Overflow or an
-    absent/invalid marker falls back to a generic tool-name title; repeated fallback titles
-    collapse like any other title, and the first missing marker in a turn is logged at
-    debug so a non-compliant model is visible without warning spam. Leading markers are
-    consumed even when prose follows, so `[[slack-progress: ...]] I am checking...` supplies
-    the title and shows only the prose; a marker that appears after prose stays literal. A
-    message made only of markers contributes no reply text. Oversized or credential-like
+    of one tool stays one row; the same title with a different explicit timeout is a
+    separate row because the timeout is part of the title. A turn with only one distinct
+    title keeps the compact rolling card and is never promoted. The summary keeps reporting
+    the number of returned tool calls and elapsed time from the first observed agent/turn
+    start (falling back to the first tool start); errored calls count as executed actions.
+    The expandable `details` of the summary lists up to six unique safe action titles (at
+    most 600 characters) and is sent once, when the task completes. A repeated title
+    reuses its row ID; a distinct title gets the next ID. A tool call with an explicit
+    timeout carries it in the title (`Running a command (timeout 30m)`). Progress markers
+    at the start of an assistant message supply FIFO custom titles for upcoming tool
+    starts (max 80 characters each, with at most 64 titles buffered); at most six safe
+    titles are retained for details.
+    Overflow or an absent/invalid marker falls back to a generic tool-name title;
+    repeated fallback titles collapse like any other title, and the first missing marker
+    in a turn is logged at debug so a non-compliant model is visible without warning
+    spam. Leading markers are consumed even when prose follows, so
+    `[[slack-progress: ...]] I am checking...` supplies the title and shows only the
+    prose; a marker that appears after prose stays literal. A message made only of markers
+    contributes no reply text. Oversized or credential-like
     marker content never becomes a title; a leading marker is removed with the marker text.
     Thinking, raw arguments, and output are not sent to Slack.
 - **A premature stop after a progress marker continues the turn.** Some models emit a
@@ -1312,3 +1318,4 @@ drive the adapter without a workspace.
 | 17 | Self-DM credentials come in two modes, with a per-person OAuth broker as the team shape | The session mode needs no app and stays the single-machine default; the user-token mode is scoped, revocable and one-per-person, which is what lets one app serve many people. The broker is a separate tiny binary because it is the only part that must be reachable from the internet; each daemon still polls its own token, because Socket Mode's fan-out cannot be partitioned per authorization. |
 | 18 | Use timeline progress for simple work and promote observed multi-step work to a bounded plan | Short turns stay lightweight; plans reflect only observed tool events, safe titles and statuses—not guessed plans, arguments, output or private reasoning. The final answer remains separate, while processing status and stop remain continuous. |
 | 19 | Steering a running turn is an explicit, requester-only command; a mid-turn message stays queued by default | A steer cannot be withdrawn and threads are shared, so making replies interrupt would let one person redirect another's work. pi's reported steering queue, not local timing, decides the status. |
+| 20 | A queued message waits on the running turn's progress, not a fixed total; a tool's explicit timeout replaces the default inactivity budget | A healthy two-minute turn must not cancel the follow-up, while a silent tool still needs a bounded answer. Timeout metadata is already in the tool start event, so the card can show it without exposing arguments. |
