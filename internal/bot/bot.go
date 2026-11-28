@@ -721,8 +721,8 @@ func (b *Bot) startTurn(ctx context.Context, th *thread, m Message) {
 				// The request never reached pi, so this is an answered refusal, not
 				// a failed turn; the wait is still worth recording.
 				busy = true
-				b.log.Info("a request waited out its admission budget; answering instead of starting it",
-					"thread", th.key, "wait", b.queueWait())
+				b.log.Info("the running turn made no progress within the admission budget; answering instead of starting the request",
+					"thread", th.key, "idle_wait", b.queueWait())
 			} else {
 				b.log.Warn("turn failed", "thread", th.key, "error", err)
 			}
@@ -741,10 +741,10 @@ func (b *Bot) startTurn(ctx context.Context, th *thread, m Message) {
 	}()
 }
 
-// queueWait is how long a prompt may wait for its thread's running turn before
-// pi-chat answers it instead of starting it. It is the same admission budget the
-// warm-session queue uses (DESIGN.md §10): a request that cannot be admitted
-// within it is answered, never held.
+// queueWait is how long a prompt may wait while its thread's running turn makes
+// no progress before pi-chat answers it instead of starting it. Streaming
+// deltas and tool updates refresh the running turn's activity; a tool with an
+// explicit timeout uses that timeout (plus a small grace) instead.
 func (b *Bot) queueWait() time.Duration {
 	if seconds := b.cfg.Concurrency.AdmissionWaitSeconds; seconds > 0 {
 		return time.Duration(seconds) * time.Second

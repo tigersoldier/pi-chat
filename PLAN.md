@@ -627,10 +627,12 @@ user renames, and tests cover event parsing, search boundaries and source render
 - [x] Make interactive approval the default for consequential tool actions, and keep
       automatic approval as an explicit opt-in: `behavior.approvals` now defaults to
       `"interactive"`, so `--approve` is added only when the owner sets `"auto"`.
-- [x] Bound the wait for a thread's turn by `concurrency.admission_wait_seconds` and answer
-      the queued request when it runs out (how long the turn has run, the open tool call, and
-      `@pi /abort`): a turn whose tool call never returns used to hold the thread's slot and
-      swallow every later message silently.
+- [x] Bound the wait for a thread's turn by its progress, not a fixed total: streaming
+      output refreshes the inactivity budget, a tool's explicit timeout replaces it and is
+      shown in the progress card, and a stalled turn is answered with how long it has run,
+      the open tool call (and its timeout when specified), and `@pi /abort`. A turn whose
+      tool call never returns used to hold the thread's slot and swallow every later
+      message silently.
 
 **Exit:** the progress lifecycle and approval default are implemented and unit-tested;
 feedback controls and live Slack acceptance still need to land before the full milestone is
