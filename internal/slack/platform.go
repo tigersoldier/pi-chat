@@ -310,6 +310,28 @@ func (p *Platform) CompleteRequest(ctx context.Context, m bot.Message) error {
 	return p.replaceRequestReaction(ctx, m, "white_check_mark")
 }
 
+// MarkSteered replaces the request's progress marker with the steering marker.
+// It is not a completion: the steered message belongs to the running turn, whose
+// own request message carries the outcome. Like the other reaction transitions
+// it attempts the new marker even when removing an old one failed.
+func (p *Platform) MarkSteered(ctx context.Context, m bot.Message) error {
+	var result error
+	for _, reaction := range []string{"eyes", "hourglass_flowing_sand"} {
+		if err := p.api.RemoveReaction(ctx, m.Thread.Channel, m.TS, reaction); err != nil && !IsCode(err, "no_reaction") && result == nil {
+			result = fmt.Errorf("remove the in-progress %s reaction: %w", reaction, err)
+		}
+	}
+	if err := p.api.AddReaction(ctx, m.Thread.Channel, m.TS, "zap"); err != nil && !IsCode(err, "already_reacted") && result == nil {
+		result = fmt.Errorf("add the zap request reaction: %w", err)
+	}
+	return result
+}
+
+// MarkSteerQueued returns a steer that an abort discarded to the queued state.
+func (p *Platform) MarkSteerQueued(ctx context.Context, m bot.Message) error {
+	return p.transitionRequestReaction(ctx, m, "zap", "hourglass_flowing_sand")
+}
+
 // FailRequest replaces an in-progress reaction with a warning reaction.
 func (p *Platform) FailRequest(ctx context.Context, m bot.Message) error {
 	return p.replaceRequestReaction(ctx, m, "warning")
@@ -353,7 +375,7 @@ func containsUser(users []string, userID string) bool {
 
 func isRequestReaction(name string) bool {
 	switch name {
-	case "eyes", "hourglass_flowing_sand", "white_check_mark", "warning", "shrug":
+	case "eyes", "hourglass_flowing_sand", "zap", "white_check_mark", "warning", "shrug":
 		return true
 	default:
 		return false

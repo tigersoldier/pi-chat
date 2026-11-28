@@ -57,6 +57,8 @@ type fakePlatform struct {
 	started               []requestStartRecord
 	completed             []Message
 	failed                []requestFailureRecord
+	steered               []Message
+	steerQueued           []Message
 	onStart               func()
 	opened                []string // the text of each thread the core asked for
 	thread                Thread   // what OpenThread returns; zero means a stand-in
@@ -161,6 +163,20 @@ func (p *fakePlatform) FailRequest(ctx context.Context, m Message) error {
 		deadline:    deadline,
 		hasDeadline: hasDeadline,
 	})
+	return nil
+}
+
+func (p *fakePlatform) MarkSteered(_ context.Context, m Message) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.steered = append(p.steered, m)
+	return nil
+}
+
+func (p *fakePlatform) MarkSteerQueued(_ context.Context, m Message) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.steerQueued = append(p.steerQueued, m)
 	return nil
 }
 
@@ -274,6 +290,18 @@ func (p *fakePlatform) completedRequests() []Message {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return append([]Message(nil), p.completed...)
+}
+
+func (p *fakePlatform) steeredRequests() []Message {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]Message(nil), p.steered...)
+}
+
+func (p *fakePlatform) queuedSteers() []Message {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]Message(nil), p.steerQueued...)
 }
 
 func (p *fakePlatform) failedRequests() []Message {
