@@ -363,7 +363,9 @@ bounded — see the observation section above).
   keeps the session alive after pi-chat exits. On startup, pi-chat finds that notice in
   the entry stream and posts only its assistant reply, before any later user turn, back
   into the same Slack thread. Successfully posted checkpoints are marked before cleanup
-  so a cleanup failure does not repost. Sessions still running are retried during
+  so a cleanup failure does not repost; posting the recovered reply also clears the
+  thread's `processing` status, which the old process may have left set when the
+  shutdown-notice turn began. Sessions still running are retried during
   maintenance; checkpoints expire after seven days. A crash may leave a warm marker but
   cannot send a shutdown notice. The sweep also repairs a warm marker for a thread whose
   connection died while the process kept running.
