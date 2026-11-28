@@ -333,9 +333,10 @@ rather than once per turn.
   catalog ambiguous — for `@pi /resume`, and for anyone reading it. The suffix is the number
   of retired sessions, so a rebuilt database lands on the same names.
 
-**Still open from the same interview:** how a message that arrives *while* a turn is
-running is handled (the default, and what the code does, is the next turn's transcript;
-steering it into the running turn is the alternative), and whether the first turn in a
+**A message that arrives *while* a turn is running stays the next turn's prompt by
+default.** Steering is an explicit, requester-only command rather than a side effect of
+posting, because a steer cannot be withdrawn and a thread is shared (§5, *Steering a
+running turn*). **Still open from the same interview:** whether the first turn in a
 thread that already had a human conversation should read that history (the code does,
 bounded — see the observation section above).
 
@@ -467,6 +468,60 @@ What reaches a session, and what does not:
 | Channel thread, `@pi <text>` | A prompt; the mention is optional but harmless |
 | DM thread, plain text | A prompt: in a DM the conversation is already the address |
 | Any thread, a message that addresses nobody | **Dropped**, and before the allowlist is consulted: whoever sent it, it is not a request, so there is nothing to answer and nothing to refuse
+
+### Steering a running turn (built 2026-11-28)
+
+A thread already has three verbs: a plain addressed message **queues** for the next turn,
+`@pi /abort` **cancels** the running turn, and steering **redirects** it. Steering is the
+only one that changes work in progress, so it is explicit and attributable.
+
+- **`@pi /steer <text>`** sends `<text>` as a steer to the running turn. Thread scope
+  only, like every other control command; a root has no running turn.
+- **A bare `@pi /steer`** promotes the caller's oldest queued prompt in this thread,
+  provided that request is still waiting (rule 9 has not answered it) and this turn has
+  no accepted steer yet. The promoted message swaps `:hourglass_flowing_sand:` for
+  `:zap:`, and its waiting request is retired so it does not both steer and run as a
+  later turn. If the queued message has already started its own turn, it refuses. It
+  never promotes somebody else's queued prompt: only the running turn's requester may
+  steer, and the text being steered must be theirs.
+- **Only the running turn's requester may steer.** Anybody else gets an ephemeral refusal
+  and their message queues normally. Approval dialogs are bound the same way, and for the
+  same reason: a steer cannot be withdrawn, so one person must not redirect another's
+  work. Three accepted steers per turn per person bound what one thread can inject.
+- **While no turn is running**, `/steer <text>` runs as a normal prompt with a one-line
+  notice instead of dead-ending the person; a bare `/steer` is an ephemeral error. Text is
+  required; images wait for general attachment passthrough. There is no undo: `/abort`
+  cancels the turn, and a steer already handed to a model call cannot be recalled.
+
+**Status comes from pi, not from local timing.** The `steer` response's `disposition`
+(`queued` or `handled`) acknowledges acceptance and no more; a `handled` steer was
+consumed by an input handler and is not expected in the queue. The turn event handler
+records `queue_update` (already forwarded verbatim by the gateway), whose `steering` and
+`followUp` arrays are the complete pending sets: `:zap:` on the steering message means
+accepted, and a text that leaves `steering` is treated as consumed by the agent loop. An
+abort requeues the ones its last report still listed. With pi 1.6.0's default
+`one-at-a-time` steering mode a steer can legitimately wait across a completed assistant
+turn, so still being queued is not a failure. A steer accepted after the turn settled is
+normal pending input for the next run — it does not start one — and the acknowledgement
+says "sent as a steer", never that it changed the running turn.
+
+**Abort preserves pending text.** An abort discards forwarded steers, so one that is still
+listed in `steering` at abort time returns to the thread as a normal prompt; one that had
+already left the queue stays applied. `clear_queue`'s returned steering text is the
+fallback evidence. This is the only place a promoted message is less durable than a queued
+one, and the reason the queue reports matter beyond decoration.
+
+**Everything the caller sees is ephemeral** — acceptance, refusals, the promotion and
+every error (no queued message, already steered, somebody else's message, the message just
+started, no running turn), following §5's existing ephemeral answers. Failures to post one
+are logged and never fall back to a public reply. Reactions carry the durable state
+(`:hourglass_flowing_sand:` queued, `:zap:` steered); the running progress shows "Applying
+steering input" only when pi reports the steer consumed. `/help` states the three verbs
+and that pending steers survive an abort but applied ones do not.
+
+**Not in this decision:** steering triggered by a reaction (it needs `reactions:read` and
+`reaction_added`, which the app does not request), steering by non-requesters, images in a
+steer, and any change to the gateway or the Slack manifest.
 
 ### Command reference (v1)
 
@@ -1256,3 +1311,4 @@ drive the adapter without a workspace.
 | 16 | The self-DM is polled, not websocketed, and its interactivity is numbered replies | Polling needs no undocumented client endpoints; the surface has no notification (Slack never marks your own message unread) and no response URL, so text is the honest interface. The costs — an account-wide credential and Slack's documented detection of non-official clients — are why the surface is off by default and documented rather than recommended. |
 | 17 | Self-DM credentials come in two modes, with a per-person OAuth broker as the team shape | The session mode needs no app and stays the single-machine default; the user-token mode is scoped, revocable and one-per-person, which is what lets one app serve many people. The broker is a separate tiny binary because it is the only part that must be reachable from the internet; each daemon still polls its own token, because Socket Mode's fan-out cannot be partitioned per authorization. |
 | 18 | Use timeline progress for simple work and promote observed multi-step work to a bounded plan | Short turns stay lightweight; plans reflect only observed tool events, safe titles and statuses—not guessed plans, arguments, output or private reasoning. The final answer remains separate, while processing status and stop remain continuous. |
+| 19 | Steering a running turn is an explicit, requester-only command; a mid-turn message stays queued by default | A steer cannot be withdrawn and threads are shared, so making replies interrupt would let one person redirect another's work. pi's reported steering queue, not local timing, decides the status. |

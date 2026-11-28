@@ -21,7 +21,7 @@ this worktree implements the M8 progress-report path. Live Slack acceptance rema
 | M2 — repo prep | **Done** (see M2 below). Module is `github.com/tigersoldier/pi-chat`; no Google Chat artifact and no GCP dependency remains |
 | M3 — phase-0 vertical slice | **Done and verified end-to-end** on 2026-09-27: a mention in a Slack thread streamed a real pi answer back into it (see M3 below) |
 | M4 — phase-1 MVP | **Done and verified live** on 2026-09-28: commands, allowlist refusals, SQLite thread state, provisioned project directories, cold/resume, startup GC (see M4 below) |
-| M5 — phase 2 | **In progress.** `/abort`, `/model`, `/stop`, interactive approvals, and `closed` status on delete are implemented; warm-session eviction/queueing, title updates, and stream fallback hardening remain |
+| M5 — phase 2 | **In progress.** `/abort`, `/steer`, `/model`, `/stop`, interactive approvals, and `closed` status on delete are implemented; warm-session eviction/queueing, title updates, and stream fallback hardening remain |
 | M7 — context-aware agent sessions | **Planned.** Context, retention, and Slack-title ownership decisions remain |
 | M8 — long-task progress | **In progress.** Timeline-to-plan promotion, bounded task rows, throttled updates, processing-status renewal, interrupted-report recovery, and interactive approval by default are implemented and pass full Go/race tests plus `go vet`; feedback controls and live acceptance remain |
 | Chat tools v1 | **Implemented, Go/race-tested, and loaded by the installed Pi RPC runtime; live Slack validation pending.** Opt-in extension, private UDS broker, durable session bindings, bounded read-only Slack tools |
@@ -32,12 +32,12 @@ this worktree implements the M8 progress-report path. Live Slack acceptance rema
 | Upstream rebind fix | **Not filed.** Owner is the user |
 
 **Current position: M0–M4.7 are complete. Chat-tools v1 is implemented and unit-tested;
-live Slack acceptance remains pending. M5 has non-forcing `/abort`, `/model`, `/stop`, and
-interactive approval dialogs. This worktree adds M8's bounded hybrid progress reports,
-status renewal, and restart interruption handling, and makes interactive approval the default;
-full Go/race tests and `go vet` pass, while live Slack verification and feedback controls
-remain. M5 still needs warm-session eviction/queueing,
-title updates, and streaming fallback hardening. `/delete` and its `closed` status are implemented.**
+live Slack acceptance remains pending. M5 has non-forcing `/abort`, `/steer`, `/model`,
+`/stop`, and interactive approval dialogs. This worktree adds steering controls on top of
+main's M8 progress reports, status renewal, restart interruption handling, and interactive
+approval default; full Go/race tests and `go vet` pass, while live Slack verification and
+feedback controls remain. M5 still needs warm-session eviction/queueing, title updates,
+and streaming fallback hardening. `/delete` and its `closed` status are implemented.**
 
 ---
 
@@ -559,6 +559,13 @@ once, not per turn.
       `StopSession(force:false)`, keeping the session file/worktree and refusing busy/shared
       sessions. Unit tests cover command routing, no-session behavior, stop state and exact
       configured model selection; deployment acceptance remains pending.
+- [x] Steering controls (DESIGN §5): `@pi /steer <text>`, and bare `@pi /steer`
+      promoting the caller's oldest still-waiting prompt when the turn has no steer yet.
+      Requester-only, three per turn, ephemeral acks/errors, `:zap:` plus pi's
+      `queue_update` as the status truth, and abort returning a still-pending promoted
+      steer to the queue. Unit and race tests cover the command, promotion rollback,
+      abort requeue, and the reaction transitions; no new Slack scopes and no gateway
+      change. Live Slack acceptance remains pending.
 - [x] Interactive approvals: `confirm`/`select` buttons and `input`/`editor` modals via
       `trigger_id`; `pending_ui` stores an opaque route id, original request id, thread/session,
       method and expiry; buttons and modal submissions answer through `RespondUI`. Expired and stale dialogs are
