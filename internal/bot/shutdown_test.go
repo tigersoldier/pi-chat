@@ -1,11 +1,14 @@
 package bot
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/tigersoldier/pi-chat/internal/store"
 	"github.com/tigersoldier/pi-gateway/gwclient"
@@ -155,6 +158,96 @@ func TestCheckShutdownResponsesDoesNotRepeatPostedCheckpoint(t *testing.T) {
 	if len(platform.notices) != 0 {
 		t.Fatalf("posted checkpoint was delivered again: %+v", platform.notices)
 	}
+}
+
+func TestCheckShutdownResponseClearsStaleStatus(t *testing.T) {
+	b, platform, st := newTestBot(t)
+	const ts = "1700000000.000100"
+	thread := Thread{Workspace: "T1", Channel: "C1", ThreadTS: ts}
+	seedThread(t, st, store.ThreadRow{
+		ThreadKey: thread.Key(), WorkspaceID: thread.Workspace, ChannelID: thread.Channel,
+		ThreadTS: thread.ThreadTS, SessionPath: "/test-session.jsonl", State: store.StateWarm,
+	})
+	th, ok := b.tracked(thread)
+	if !ok {
+		t.Fatal("the seeded thread did not load")
+	}
+	th.client = startShutdownGateway(t, th, []json.RawMessage{
+		sessionEntry(t, "notice-entry", "user", shutdownNoticeText("notice-1")),
+		sessionEntry(t, "answer-entry", "assistant", "finished safely"),
+	}, "answer-entry")
+
+	checkpoint := store.ShutdownCheckpoint{
+		ThreadKey: thread.Key(), SessionPath: "/test-session.jsonl", LeafID: "before",
+		NoticeID: "notice-1", CreatedAt: time.Now(),
+	}
+	if err := st.PutShutdownCheckpoint(context.Background(), checkpoint); err != nil {
+		t.Fatalf("PutShutdownCheckpoint: %v", err)
+	}
+
+	b.CheckShutdownResponses(context.Background())
+
+	if len(platform.notices) != 1 {
+		t.Fatalf("shutdown responses = %+v, want the recovered reply", platform.notices)
+	}
+	statuses := platform.reportedStatuses()
+	if len(statuses) == 0 || statuses[len(statuses)-1] != StatusIdle {
+		t.Fatalf("statuses after the recovered reply = %v, want a final %q", statuses, StatusIdle)
+	}
+}
+
+// startShutdownGateway serves the entry reads a shutdown-response check makes.
+func startShutdownGateway(t *testing.T, th *thread, entries []json.RawMessage, leafID string) *gwclient.Client {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		enc, dec := json.NewEncoder(conn), json.NewDecoder(bufio.NewReader(conn))
+		var hello json.RawMessage
+		if dec.Decode(&hello) != nil {
+			return
+		}
+		_ = enc.Encode(protocol.Welcome{Type: "gw_welcome", Protocol: protocol.Version,
+			ClientID: "shutdown-test", Concurrency: "queue",
+			Session: &protocol.SessionRef{Path: "/test-session.jsonl"}})
+		for {
+			var raw json.RawMessage
+			if dec.Decode(&raw) != nil {
+				return
+			}
+			var command struct{ Type, ID string }
+			_ = json.Unmarshal(raw, &command)
+			data := map[string]any{}
+			if command.Type == "get_entries" {
+				data["entries"] = entries
+				data["leafId"] = leafID
+			}
+			_ = enc.Encode(map[string]any{
+				"type": "response", "id": command.ID, "command": command.Type,
+				"success": true, "data": data,
+			})
+		}
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	t.Cleanup(cancel)
+	client, err := gwclient.Dial(ctx, gwclient.Config{
+		Addr: ln.Addr().String(), Token: "test", OnEvent: th.onEvent,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close(); <-done })
+	return client
 }
 
 func TestShutdownResponseRequiresTheMatchingNoticeAndStopsAtNextUser(t *testing.T) {

@@ -303,6 +303,13 @@ func (b *Bot) checkShutdownResponse(ctx context.Context, checkpoint store.Shutdo
 		b.log.Warn("cannot post a shutdown session response", "thread", checkpoint.ThreadKey, "error", err)
 		return
 	}
+	// The shutdown notice may have briefly marked the session processing before
+	// the old process exited. The reply has been delivered, so clear the stale
+	// indicator even if the checkpoint write fails. Use a fresh context: the
+	// parent is bounded and may be the one that expired during the restart.
+	statusCtx, cancelStatus := context.WithTimeout(context.WithoutCancel(ctx), renderTerminalTimeout)
+	b.setStatus(statusCtx, th, StatusIdle)
+	cancelStatus()
 	persistCtx, cancelPersist := context.WithTimeout(context.WithoutCancel(ctx), storeTimeout)
 	defer cancelPersist()
 	if err := b.store.MarkShutdownCheckpointPosted(persistCtx, checkpoint.ThreadKey, checkpoint.SessionPath, checkpoint.NoticeID); err != nil {
