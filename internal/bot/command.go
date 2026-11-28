@@ -145,6 +145,12 @@ func controls() map[string]control {
 			summary: "cancel the running turn; queued prompts survive",
 			run:     (*Bot).cmdAbort,
 		},
+		"steer": {
+			scope:   scopeThread,
+			summary: "redirect the running turn; without text, steer your oldest queued prompt",
+			usage:   "[text]",
+			run:     (*Bot).cmdSteer,
+		},
 		"delete": {
 			scope:   scopeThread,
 			summary: "delete this thread's session and its worktree",
@@ -258,6 +264,12 @@ func (b *Bot) cmdAbort(ctx context.Context, r request, _ string) error {
 		b.answer(ctx, r, "This thread has no session to abort yet.")
 		return nil
 	}
+	// Capture the steers pi last reported as still queued: abort discards them,
+	// and their text would otherwise never reach the thread.
+	var discarded []steerDelivery
+	if cur := th.cur.Load(); cur != nil {
+		discarded = cur.discardedSteers()
+	}
 	stopped, err := th.abort(ctx)
 	if err != nil {
 		return fmt.Errorf("abort the running turn: %w", err)
@@ -266,7 +278,12 @@ func (b *Bot) cmdAbort(ctx context.Context, r request, _ string) error {
 		b.answer(ctx, r, "No turn is running in this thread.")
 		return nil
 	}
-	b.answer(ctx, r, "The current turn was stopped. Queued prompts will still run.")
+	b.requeueAbortedSteers(ctx, th, discarded)
+	text := "The current turn was stopped. Queued prompts will still run."
+	if len(discarded) > 0 {
+		text += " Pending steering input was put back in the queue."
+	}
+	b.answer(ctx, r, text)
 	return nil
 }
 
@@ -751,6 +768,8 @@ func (b *Bot) helpText(ctx context.Context, r request) string {
 		"*Commands*:",
 	}
 	lines = append(lines, b.commandLines(scopeThread, threadForm)...)
+	lines = append(lines, "",
+		fmt.Sprintf("`%ssteer` applies at the running turn's next step. A bare `%ssteer` promotes your oldest queued prompt; `%sabort` puts still-pending steers back in the queue.", threadForm, threadForm, threadForm))
 	if commands, ok := b.sessionCommands(ctx, r); ok {
 		lines = append(lines, "", "*pi's commands in this session* (passed straight through):")
 		for i, c := range commands {

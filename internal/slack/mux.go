@@ -159,6 +159,33 @@ func (m *MultiPlatform) FailRequest(ctx context.Context, msg bot.Message) error 
 	return reporter.FailRequest(ctx, msg)
 }
 
+// MarkSteered marks the steering message through its owning surface.
+func (m *MultiPlatform) MarkSteered(ctx context.Context, msg bot.Message) error {
+	platform, err := m.forChannel(msg.Thread.Channel)
+	if err != nil {
+		return err
+	}
+	reporter, ok := platform.(bot.RequestSteerReporter)
+	if !ok {
+		return nil
+	}
+	return reporter.MarkSteered(ctx, msg)
+}
+
+// MarkSteerQueued returns a discarded steer to the queued state through its
+// owning surface.
+func (m *MultiPlatform) MarkSteerQueued(ctx context.Context, msg bot.Message) error {
+	platform, err := m.forChannel(msg.Thread.Channel)
+	if err != nil {
+		return err
+	}
+	reporter, ok := platform.(bot.RequestSteerReporter)
+	if !ok {
+		return nil
+	}
+	return reporter.MarkSteerQueued(ctx, msg)
+}
+
 // OpenThread opens the thread on the surface that owns the channel it is
 // opened in.
 func (m *MultiPlatform) OpenThread(ctx context.Context, channel, text string) (bot.Thread, error) {

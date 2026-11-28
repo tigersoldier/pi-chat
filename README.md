@@ -23,7 +23,7 @@ worktrees, `/pi help|status|resume`, pass-through commands, idle close and cold 
 The Slack app manifest enables Agent Sessions, including status and a stop button when the
 workspace allows the agent experience. Opt-in read-only chat-tools v1 is implemented and
 unit-tested, but has not yet been verified against a live Slack workspace. Phase 2 is
-underway: `/abort`, `/model`, `/stop`, and interactive approvals are implemented. Blocking
+underway: `/abort`, `/steer`, `/model`, `/stop`, and interactive approvals are implemented. Blocking
 `confirm`/`select` dialogs use buttons; `input`/`editor` dialogs use Slack modals.
 Interactive approval is the default; `behavior.approvals = "auto"` is the explicit opt-in for
 pi resolving dialogs itself. The flows are unit-tested; live Slack acceptance is pending. Warm-session eviction/queueing and streaming
@@ -122,8 +122,9 @@ inside message threads, which is why the two forms differ.
 
 > **What works today:** the mention forms and `/pi help`, `/pi status`, `/pi resume`,
 > `@pi /status`, `@pi /resume` for restoring a session retired in that thread, `/abort`,
-> `/model [provider/model]`, `/stop`, `/delete` (with confirmation), and pass-through of
-> pi's own commands. Control commands are handled by pi-chat, never forwarded as agent text.
+> `/steer [text]`, `/model [provider/model]`, `/stop`, `/delete` (with confirmation), and
+> pass-through of pi's own commands. Control commands are handled by pi-chat, never
+> forwarded as agent text.
 
 | Where | Form | Example |
 |---|---|---|
@@ -137,15 +138,22 @@ inside message threads, which is why the two forms differ.
 A session is always thread-scoped; a root command never touches one. `/pi help`
 and `@pi /help` print the current list.
 
+A message that arrives while a turn is running waits and runs as the next turn. To
+redirect the running turn instead, use `@pi /steer <text>`: only the person who started
+the turn can steer it, and pi applies the text at its next step. A bare `@pi /steer`
+turns your oldest queued prompt into that steer. Steering cannot be undone; `/abort`
+stops the turn and puts still-pending steers back in the queue.
+
 In a **one-to-one DM**, plain text starts a session at the root and continues it in a
 thread — no mention needed. In a **channel or group DM**, only a message that mentions pi
 starts work; other replies are silently ignored as requests and read as context the next
 time pi is addressed. On the app surface, accepted mentions and one-to-one DM requests
-get an `eyes` reaction; successful turns replace it with a `white_check_mark`, and
-failed turns replace it with a `warning`. Requests outside the access policy get a
-`shrug` reaction and a private refusal. Plain text at channel or group DM roots is
-ignored, so busy rooms do not turn every later
-message into a prompt.
+get an `eyes` reaction; a request waiting behind a running turn gets
+`hourglass_flowing_sand`, and a message accepted as a steer gets `zap`. Successful turns
+replace the turn's marker with a `white_check_mark`; failed turns replace it with a
+`warning`. Requests outside the access policy get a `shrug` reaction and a private
+refusal. Plain text at channel or group DM roots is ignored, so busy rooms do not turn
+every later message into a prompt.
 
 ### Images
 

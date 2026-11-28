@@ -174,6 +174,9 @@ func (th *thread) runTurn(ctx context.Context, m Message, r Renderer) error {
 	defer cancel()
 	ctx = turnCtx
 
+	pending := th.registerPending(m)
+	defer th.removePending(pending)
+
 	var st *turnState
 	held := false
 	waited := false
@@ -186,11 +189,14 @@ func (th *thread) runTurn(ctx context.Context, m Message, r Renderer) error {
 	for {
 		if !th.turnMu.TryLock() {
 			waited = true
-			if !queuedReaction {
+			if !queuedReaction && !th.pendingPromoted(pending) {
 				th.b.queueRequest(ctx, m)
 				queuedReaction = true
 			}
 			if err := th.awaitSlot(ctx, deadline); err != nil {
+				if th.promotionAccepted(pending) {
+					return nil
+				}
 				return err
 			}
 			continue
@@ -198,6 +204,13 @@ func (th *thread) runTurn(ctx context.Context, m Message, r Renderer) error {
 		held = true
 		active := th.cur.Load()
 		if active == nil {
+			// A bare /steer may have promoted this request while it waited. If it
+			// did, its text already went to the turn that owned the slot; do not
+			// start a second turn for the same message.
+			if !th.claimPending(pending) {
+				th.turnMu.Unlock()
+				return nil
+			}
 			st = newPromptTurnState()
 			st.requesterUserID = m.UserID
 			st.cancel = cancel
@@ -213,11 +226,14 @@ func (th *thread) runTurn(ctx context.Context, m Message, r Renderer) error {
 			continue
 		}
 		waited = true
-		if !queuedReaction {
+		if !queuedReaction && !th.pendingPromoted(pending) {
 			th.b.queueRequest(ctx, m)
 			queuedReaction = true
 		}
 		if err := th.waitForTurn(ctx, active, deadline); err != nil {
+			if th.promotionAccepted(pending) {
+				return nil
+			}
 			return err
 		}
 	}
@@ -887,6 +903,13 @@ type turnState struct {
 	promptReservation bool
 	requesterUserID   string // Slack user who started this prompt; empty for observed turns.
 
+	// Steering state, guarded by mu. pendingSteers are texts pi reported queued:
+	// they are the only ones an abort can destroy before the model reads them.
+	steerCount    int
+	bareSteer     bool
+	pendingSteers []steerDelivery
+	lastSteering  []string
+
 	// firstTextCh wakes the renderer as soon as user-visible text arrives, so
 	// it can create a reply without showing an empty message during thinking.
 	firstTextCh   chan struct{}
@@ -1092,6 +1115,16 @@ func (s *turnState) feed(ev gwclient.Event, log *slog.Logger) bool {
 		// stopReason and errorMessage of an assistant message that failed.
 		s.finishMessageText()
 		s.recordAssistantEnd(ev)
+
+	case "queue_update":
+		// pi reports the complete steering queue whenever it changes. A text
+		// that leaves it without an abort is the one the agent loop consumed.
+		var queue struct {
+			Steering []string `json:"steering"`
+		}
+		if err := ev.Unmarshal(&queue); err == nil {
+			s.recordSteeringQueue(queue.Steering)
+		}
 
 	case "agent_end":
 		// The fallback for a reconnect or replay that lost message_end frames.

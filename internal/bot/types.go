@@ -374,6 +374,14 @@ type RequestFailureReporter interface {
 	FailRequest(ctx context.Context, m Message) error
 }
 
+// RequestSteerReporter marks a message whose text was accepted as a steer, and
+// returns it to the queued state when an abort discarded it before pi consumed
+// it. It is optional because some surfaces cannot react to the original message.
+type RequestSteerReporter interface {
+	MarkSteered(ctx context.Context, m Message) error
+	MarkSteerQueued(ctx context.Context, m Message) error
+}
+
 // Suggestion is one prompt a platform offers before the user types: a title for
 // the choice, and the message choosing it sends.
 type Suggestion struct {

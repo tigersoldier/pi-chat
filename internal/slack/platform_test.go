@@ -261,6 +261,7 @@ func TestQueuedRequestLifecycleCleansOwnStaleReactions(t *testing.T) {
 		`{"name":"shrug","users":["UBOT"]},` +
 		`{"name":"white_check_mark","users":["UBOT"]},` +
 		`{"name":"warning","users":["UBOT"]},` +
+		`{"name":"zap","users":["UBOT"]},` +
 		`{"name":"heart","users":["U2"]}]},` +
 		`{"ts":"1700000000.000150","user":"UBOT","bot_id":"BPI","reactions":[{"name":"eyes","users":["UBOT"]}]},` +
 		`{"ts":"1700000000.000200","user":"U2","reactions":[{"name":"eyes","users":["U2"]}]},` +
@@ -307,6 +308,7 @@ func TestQueuedRequestLifecycleCleansOwnStaleReactions(t *testing.T) {
 		{"reactions.remove", "shrug", "1700000000.000100"},
 		{"reactions.remove", "white_check_mark", "1700000000.000100"},
 		{"reactions.remove", "warning", "1700000000.000100"},
+		{"reactions.remove", "zap", "1700000000.000100"},
 		{"reactions.remove", "eyes", message.TS},
 		{"reactions.remove", "hourglass_flowing_sand", message.TS},
 		{"reactions.add", "white_check_mark", message.TS},
@@ -2323,6 +2325,44 @@ func TestConnectionsOpenUsesTheAppToken(t *testing.T) {
 	}
 	if calls[0].auth != "Bearer xapp-test" {
 		t.Fatalf("auth header = %q, want the app token", calls[0].auth)
+	}
+}
+
+func TestSteerReactionsReplaceAndRestoreTheQueueMarker(t *testing.T) {
+	stub := &stubSlack{}
+	platform := NewPlatform(newStubAPI(t, stub), config.Defaults(),
+		Identity{TeamID: "T1", UserID: "UBOT", BotID: "BPI"}, discardLogger())
+	message := testMessage()
+	message.TS = "1700000000.000300"
+
+	if err := platform.MarkSteered(context.Background(), message); err != nil {
+		t.Fatalf("MarkSteered: %v", err)
+	}
+	if err := platform.MarkSteerQueued(context.Background(), message); err != nil {
+		t.Fatalf("MarkSteerQueued: %v", err)
+	}
+
+	calls := stub.recorded()
+	want := []struct{ method, name string }{
+		{"reactions.remove", "eyes"},
+		{"reactions.remove", "hourglass_flowing_sand"},
+		{"reactions.add", "zap"},
+		{"reactions.remove", "zap"},
+		{"reactions.add", "hourglass_flowing_sand"},
+	}
+	if len(calls) != len(want) {
+		t.Fatalf("calls = %v, want %d reaction transitions", stub.methods(), len(want))
+	}
+	for i, expected := range want {
+		if calls[i].method != expected.method {
+			t.Errorf("call %d method = %q, want %q", i, calls[i].method, expected.method)
+		}
+		if got := calls[i].params["name"]; got != expected.name {
+			t.Errorf("call %d reaction = %v, want %q", i, got, expected.name)
+		}
+		if got := calls[i].params["timestamp"]; got != message.TS {
+			t.Errorf("call %d timestamp = %v, want %q", i, got, message.TS)
+		}
 	}
 }
 

@@ -47,6 +47,12 @@ type thread struct {
 	// running turn.
 	turnMu sync.Mutex
 
+	// pendingMu guards pending, the addressed requests waiting for this thread's
+	// turn slot. A bare /steer promotes one of them, so the command path and the
+	// waiting runTurn must agree on which request owns the text.
+	pendingMu sync.Mutex
+	pending   []*pendingPrompt
+
 	// statusMu serializes user-visible status transitions with lease refreshes,
 	// so a late heartbeat cannot restore a stale processing state after idle.
 	statusMu sync.Mutex
