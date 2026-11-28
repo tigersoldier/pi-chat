@@ -902,6 +902,17 @@ func (r *renderer) progressReportTitleLocked() string {
 	if r.hasProgressSummary && r.progressSummary.Status != bot.TaskInProgress && r.progressSummary.Title != "" {
 		return r.progressSummary.Title
 	}
+	// A collapsed plan shows only its title, so expose the step that is running
+	// rather than a generic label. Prefer the most recently observed in-progress
+	// row: an earlier tool may still be running after a later one finished.
+	for i := len(r.progressTaskOrder) - 1; i >= 0; i-- {
+		task, ok := r.progressTasks[r.progressTaskOrder[i]]
+		if ok && task.Status == bot.TaskInProgress && task.Title != "" {
+			return task.Title
+		}
+	}
+	// No step is running. The agent may still be thinking or writing, so keep
+	// the turn's generic working title until it settles.
 	return "Work in progress"
 }
 
