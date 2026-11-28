@@ -1102,8 +1102,8 @@ func TestTaskUpdatesPromoteStreamToPlanAndKeepFinalAnswer(t *testing.T) {
 		} `json:"tasks"`
 	}
 	jsonParam(t, calls[4].params, "blocks", &blocks)
-	if len(blocks) != 1 || blocks[0].Type != "plan" || blocks[0].BlockID != "pi-progress-1" || blocks[0].Title != "Work in progress" {
-		t.Fatalf("plan block = %+v", blocks)
+	if len(blocks) != 1 || blocks[0].Type != "plan" || blocks[0].BlockID != "pi-progress-1" || blocks[0].Title != other.Title {
+		t.Fatalf("plan block = %+v, want the running step as the title", blocks)
 	}
 	if len(blocks[0].Tasks) != 2 || blocks[0].Tasks[0].ID != progress.ID || blocks[0].Tasks[0].Status != string(bot.TaskComplete) || blocks[0].Tasks[1].ID != other.ID || blocks[0].Tasks[1].Status != string(bot.TaskInProgress) {
 		t.Fatalf("plan tasks = %+v", blocks[0].Tasks)
@@ -1111,6 +1111,63 @@ func TestTaskUpdatesPromoteStreamToPlanAndKeepFinalAnswer(t *testing.T) {
 	if got := calls[6].params["markdown_text"]; got != "hello" {
 		t.Fatalf("final answer = %v, want separately posted markdown", got)
 	}
+}
+
+func TestProgressReportTitleTracksLatestRunningStep(t *testing.T) {
+	stub := &stubSlack{}
+	r := newTestRenderer(t, stub, "stream")
+	ctx := context.Background()
+	summary := bot.TaskProgress{ID: botProgressSummaryID, Title: "Running a command", Status: bot.TaskInProgress}
+	first := bot.TaskProgress{ID: "step-1", Title: "Read the configuration", Status: bot.TaskInProgress}
+	second := bot.TaskProgress{ID: "step-2", Title: "Run the checks", Status: bot.TaskInProgress}
+
+	if err := r.UpdateTasks(ctx, []bot.TaskProgress{summary, first, second}); err != nil {
+		t.Fatal(err)
+	}
+	assertPlanTitle := func(want string) {
+		t.Helper()
+		calls := stub.recorded()
+		var lastProgress map[string]any
+		for _, call := range calls {
+			// The first report is posted; later reports are updated in place.
+			if _, ok := call.params["blocks"]; ok {
+				lastProgress = call.params
+			}
+		}
+		if lastProgress == nil {
+			t.Fatal("no progress report call recorded")
+		}
+		var blocks []struct {
+			Title string `json:"title"`
+		}
+		jsonParam(t, lastProgress, "blocks", &blocks)
+		if len(blocks) != 1 || blocks[0].Title != want {
+			t.Fatalf("plan title = %+v, want %q", blocks, want)
+		}
+	}
+	assertPlanTitle(second.Title)
+
+	// The later step finished, but the earlier one is still running: the plan
+	// must keep showing the step that is actually active.
+	second.Status = bot.TaskComplete
+	r.mu.Lock()
+	r.lastProgressReportUpdate = time.Now().Add(-progressReportUpdateInterval)
+	r.mu.Unlock()
+	if err := r.UpdateTasks(ctx, []bot.TaskProgress{second}); err != nil {
+		t.Fatal(err)
+	}
+	assertPlanTitle(first.Title)
+
+	// Every step is terminal, but the agent is still working. The plan falls
+	// back to its generic title instead of naming a step that has finished.
+	first.Status = bot.TaskComplete
+	r.mu.Lock()
+	r.lastProgressReportUpdate = time.Now().Add(-progressReportUpdateInterval)
+	r.mu.Unlock()
+	if err := r.UpdateTasks(ctx, []bot.TaskProgress{first}); err != nil {
+		t.Fatal(err)
+	}
+	assertPlanTitle("Work in progress")
 }
 
 func TestProgressReportUpdatesAreCoalescedAndThrottled(t *testing.T) {

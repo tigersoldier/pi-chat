@@ -583,7 +583,9 @@ it is ready.
     later tools start, and becomes `complete` when the agent settles (or `error` if the turn
     is aborted or exits abnormally). Once a second distinct tool title is observed, the same
     reply is promoted to a plan report with one row per distinct safe title (at most 40 rows
-    plus one aggregate row), each row carrying only a safe title and status. A title that
+    plus one aggregate row), each row carrying only a safe title and status. The collapsed
+    plan's title is the title of the latest row still `in_progress`; when every row is
+    terminal but the agent is still working, it falls back to `Work in progress`. A title that
     repeats reuses its row and appends the count (`Running a command (×12)`), so a long loop
     of one tool stays one row; the same title with a different explicit timeout is a
     separate row because the timeout is part of the title. A turn with only one distinct
@@ -747,7 +749,9 @@ Constraints and behaviours:
       so a long turn keeps its task timeline and stop control. When a second distinct tool
       title is observed, stop the stream with `session_status: processing` and promote the same
       message to a plan; if Slack has already closed a single-task stream, replace it with a
-      task card. Keep at most 40 distinct rows plus one aggregate row, fold repeated titles
+      task card. The plan's top-level title follows the latest running row, and returns to
+      `Work in progress` when no row is running but the agent continues. Keep at most 40
+      distinct rows plus one aggregate row, fold repeated titles
       into their row with a count, expose safe titles/status only, and coalesce `chat.update`
       to Slack's three-second cadence with a fresh `block_id` per plan update. Post the final
       answer separately so the report remains visible. Renew `processing`/`suspended` status
