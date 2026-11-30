@@ -1259,6 +1259,226 @@ func TestReplaceClearsPartialProgressMarkerState(t *testing.T) {
 	}
 }
 
+func TestTrailingProgressMarkerWithProseIsConsumed(t *testing.T) {
+	st := newTurnState()
+	log := discardLogger()
+
+	st.feed(textDelta(t, "I'll check the repository."), log)
+	st.feed(textDelta(t, "\n\n[[slack-progress: Checking repository status]]"), log)
+	if got := st.takePending(); got != "I'll check the repository." {
+		t.Fatalf("streamed text = %q, want only the prose, without the trailing marker", got)
+	}
+	st.finishMessageText()
+	if got := st.text(); got != "I'll check the repository." {
+		t.Fatalf("reply text = %q, want only the prose", got)
+	}
+	if len(st.pendingProgress) != 1 || st.pendingProgress[0] != "Checking repository status" {
+		t.Fatalf("queued titles = %v, want the trailing marker title", st.pendingProgress)
+	}
+
+	st.feed(toolEvent(t, "tool_execution_start", "call-1", "bash", false), log)
+	updates := st.takeTaskUpdates()
+	if len(updates) != 1 || updates[0].Title != "Checking repository status" {
+		t.Fatalf("task update = %+v, want the trailing marker title", updates)
+	}
+}
+
+func TestTrailingProgressMarkerTitlesTheNextToolThroughMessageEnd(t *testing.T) {
+	st := newTurnState()
+	log := discardLogger()
+
+	st.feed(textDelta(t, "I'll check the repository."), log)
+	st.feed(textDelta(t, "\n\n[[slack-progress: Checking repository status]]"), log)
+	st.feed(assistantMessageEnd(t, "toolUse", ""), log)
+	st.feed(toolEvent(t, "tool_execution_start", "call-1", "bash", false), log)
+
+	updates := st.takeTaskUpdates()
+	if len(updates) != 1 || updates[0].Title != "Checking repository status" {
+		t.Fatalf("task update = %+v, want the title from the trailing marker after message_end", updates)
+	}
+	if got := st.text(); strings.Contains(got, progressMarkerOpen) || !strings.Contains(got, "I'll check the repository.") {
+		t.Fatalf("reply text = %q, want the prose and no marker", got)
+	}
+}
+
+func TestTrailingProgressMarkerIsHeldUntilTheMessageEnds(t *testing.T) {
+	st := newTurnState()
+	log := discardLogger()
+
+	st.feed(textDelta(t, "Done.\n\n[[slack-prog"), log)
+	if got := st.takePending(); got != "Done." {
+		t.Fatalf("streamed prefix = %q, want the prose without the partial marker", got)
+	}
+	st.feed(textDelta(t, "ress: Checking logs]]"), log)
+	if got := st.takePending(); got != "" {
+		t.Fatalf("a completed trailing marker leaked into the stream: %q", got)
+	}
+	st.finishMessageText()
+	if got := st.text(); strings.Contains(got, progressMarkerOpen) {
+		t.Fatalf("trailing marker remained in the reply: %q", got)
+	}
+	if len(st.pendingProgress) != 1 || st.pendingProgress[0] != "Checking logs" {
+		t.Fatalf("queued titles = %v, want the trailing marker title", st.pendingProgress)
+	}
+}
+
+func TestTrailingProgressMarkerWithoutABlankLineIsConsumed(t *testing.T) {
+	st := newTurnState()
+	log := discardLogger()
+
+	st.feed(textDelta(t, "Done.\n[[slack-progress: Checking logs]]"), log)
+	st.finishMessageText()
+	if got := st.text(); got != "Done." {
+		t.Fatalf("reply text = %q, want the prose without the separator newline", got)
+	}
+	if len(st.pendingProgress) != 1 || st.pendingProgress[0] != "Checking logs" {
+		t.Fatalf("queued titles = %v, want the trailing marker title", st.pendingProgress)
+	}
+}
+
+func TestTrailingProgressMarkerAcrossTheSeparatorDeltaIsConsumed(t *testing.T) {
+	st := newTurnState()
+	log := discardLogger()
+
+	// The blank line that separates prose from the marker can arrive before the
+	// marker itself; the marker must still be recognized and never streamed.
+	st.feed(textDelta(t, "Done.\n\n"), log)
+	st.feed(textDelta(t, "[[slack-progress: Checking logs]]"), log)
+	if got := st.takePending(); strings.Contains(got, progressMarkerOpen) {
+		t.Fatalf("trailing marker leaked into the stream: %q", got)
+	}
+	st.finishMessageText()
+	if got := strings.TrimSpace(st.text()); got != "Done." {
+		t.Fatalf("reply text = %q, want the prose without the marker", got)
+	}
+	if len(st.pendingProgress) != 1 || st.pendingProgress[0] != "Checking logs" {
+		t.Fatalf("queued titles = %v, want the trailing marker title", st.pendingProgress)
+	}
+}
+
+func TestProgressMarkerBetweenSentencesStaysLiteral(t *testing.T) {
+	st := newTurnState()
+	log := discardLogger()
+	text := "Before [[slack-progress: quoted]] after"
+
+	st.feed(textDelta(t, text), log)
+	st.finishMessageText()
+	if got := st.text(); got != text {
+		t.Fatalf("reply text = %q, want the inline marker preserved", got)
+	}
+	if len(st.pendingProgress) != 0 {
+		t.Fatalf("an inline marker supplied a title: %v", st.pendingProgress)
+	}
+}
+
+func TestTrailingProgressMarkerInsideAFenceStaysLiteral(t *testing.T) {
+	st := newTurnState()
+	log := discardLogger()
+	text := "```\n[[slack-progress: hidden status]]"
+
+	st.feed(textDelta(t, text), log)
+	st.finishMessageText()
+	if got := st.text(); got != text {
+		t.Fatalf("fenced marker was altered: %q", got)
+	}
+	if len(st.pendingProgress) != 0 {
+		t.Fatalf("a fenced marker supplied a title: %v", st.pendingProgress)
+	}
+}
+
+func TestMultipleTrailingProgressMarkersAreConsumedInOrder(t *testing.T) {
+	st := newTurnState()
+	log := discardLogger()
+
+	st.feed(textDelta(t, "Work done.\n\n[[slack-progress: First action]]\n\n[[slack-progress: Second action]]"), log)
+	st.finishMessageText()
+	if got := st.text(); got != "Work done." {
+		t.Fatalf("reply text = %q, want only the prose", got)
+	}
+	if len(st.pendingProgress) != 2 || st.pendingProgress[0] != "First action" || st.pendingProgress[1] != "Second action" {
+		t.Fatalf("queued titles = %v, want both trailing markers in order", st.pendingProgress)
+	}
+}
+
+func TestTrailingProgressMarkersOnOneLineAreConsumedInOrder(t *testing.T) {
+	st := newTurnState()
+	log := discardLogger()
+
+	st.feed(textDelta(t, "Work done.\n\n[[slack-progress: First action]][[slack-progress: Second action]]"), log)
+	st.finishMessageText()
+	if got := st.text(); got != "Work done." {
+		t.Fatalf("reply text = %q, want only the prose", got)
+	}
+	if len(st.pendingProgress) != 2 || st.pendingProgress[0] != "First action" || st.pendingProgress[1] != "Second action" {
+		t.Fatalf("queued titles = %v, want both markers in source order", st.pendingProgress)
+	}
+}
+
+func TestTrailingProgressMarkerWithCRLFIsConsumed(t *testing.T) {
+	st := newTurnState()
+	log := discardLogger()
+
+	st.feed(textDelta(t, "Done.\r\n\r\n[[slack-progress: Checking logs]]\r\n"), log)
+	st.finishMessageText()
+	if got := st.text(); got != "Done." {
+		t.Fatalf("reply text = %q, want the prose without CRLF separators", got)
+	}
+	if len(st.pendingProgress) != 1 || st.pendingProgress[0] != "Checking logs" {
+		t.Fatalf("queued titles = %v, want the trailing marker title", st.pendingProgress)
+	}
+}
+
+func TestIncompleteTrailingProgressMarkerIsFlushed(t *testing.T) {
+	st := newTurnState()
+	log := discardLogger()
+
+	st.feed(textDelta(t, "Work done.\n\n[[slack-progress: Checking"), log)
+	st.finishMessageText()
+	got := st.text()
+	if !strings.Contains(got, "Work done.") || !strings.Contains(got, "Checking") {
+		t.Fatalf("incomplete trailing marker lost text: %q", got)
+	}
+	if len(st.pendingProgress) != 0 {
+		t.Fatalf("an incomplete trailing marker supplied a title: %v", st.pendingProgress)
+	}
+}
+
+func TestIncompleteTrailingProgressMarkerWithSensitiveContentIsDropped(t *testing.T) {
+	st := newTurnState()
+	log := discardLogger()
+
+	st.feed(textDelta(t, "Work done.\n\n[[slack-progress: AKIAIOSFODNN7EXAMPLE"), log)
+	st.finishMessageText()
+	if got := st.text(); strings.Contains(got, "AKIAIOSFODNN7EXAMPLE") {
+		t.Fatalf("credential-like incomplete marker was echoed into the reply: %q", got)
+	}
+	if !strings.Contains(st.text(), "Work done.") {
+		t.Fatalf("the prose was lost with the unsafe marker tail: %q", st.text())
+	}
+	if len(st.pendingProgress) != 0 {
+		t.Fatalf("an incomplete trailing marker supplied a title: %v", st.pendingProgress)
+	}
+}
+
+func TestTrailingProgressMarkerIsStrippedFromAuthoritativeTextAndRecovery(t *testing.T) {
+	st := newTurnState()
+	if got := st.authoritativeText("Done.\n\n[[slack-progress: hidden status]]"); got != "Done." {
+		t.Fatalf("authoritative answer = %q, want the trailing marker removed", got)
+	}
+	if got := st.authoritativeText("[[slack-progress: hidden status]]"); got != "" {
+		t.Fatalf("marker-only authoritative answer = %q, want empty", got)
+	}
+	inline := "Done. [[slack-progress: quoted status]]"
+	if got := st.authoritativeText(inline); got != inline {
+		t.Fatalf("inline marker authoritative answer = %q, want it preserved", got)
+	}
+
+	st.replace("Recovered.\n[[slack-progress: hidden status]]")
+	if got := st.text(); got != "Recovered." {
+		t.Fatalf("recovered text = %q, want the trailing marker removed", got)
+	}
+}
+
 func TestParallelProgressMarkersStayInToolStartOrder(t *testing.T) {
 	st := newTurnState()
 	log := discardLogger()
