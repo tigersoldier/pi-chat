@@ -912,11 +912,16 @@ type turnState struct {
 	progressElapsedCaptured      bool
 
 	// rawMessage holds text since the start of the current assistant message
-	// until it is known whether the whole message is a progress marker. A
-	// marker is only treated as progress when it is the entire message: prose
-	// that happens to quote one stays visible.
-	rawMessage      strings.Builder
-	messageDecided  bool
+	// until it is known whether the message is a marker-only message or starts
+	// with leading markers. Leading markers are metadata even when prose
+	// follows; a marker quoted between sentences stays visible.
+	rawMessage     strings.Builder
+	messageDecided bool
+	// messageTail is the part of a decided message that could still be a
+	// trailing progress marker. It is held back from the renderer until the
+	// marker is completed or the message ends, so a marker on its own line at
+	// the end never flashes in the reply.
+	messageTail     string
 	pendingProgress []string
 
 	outcome turnOutcome
@@ -1014,6 +1019,7 @@ func (s *turnState) rearmForContinuation() {
 	s.progressElapsedCaptured = false
 	s.rawMessage.Reset()
 	s.messageDecided = false
+	s.messageTail = ""
 	s.pendingProgress = nil
 	s.currentMessage.Reset()
 	s.work = false
@@ -1924,7 +1930,7 @@ func taskTitle(toolName string) string {
 func (s *turnState) appendAssistantDelta(delta string) {
 	s.mu.Lock()
 	if s.messageDecided {
-		wrote := s.appendLocked(delta)
+		wrote := s.appendDecidedLocked(delta)
 		s.mu.Unlock()
 		if wrote {
 			s.signalText()
@@ -1954,11 +1960,37 @@ func (s *turnState) appendAssistantDelta(delta string) {
 	// happens to quote, and stream the rest normally.
 	s.messageDecided = true
 	s.rawMessage.Reset()
-	wrote := s.appendLocked(raw)
+	wrote := s.appendDecidedLocked(raw)
 	s.mu.Unlock()
 	if wrote {
 		s.signalText()
 	}
+}
+
+// appendDecidedLocked appends text from a message that is already known to be
+// ordinary text, holding back a possible trailing progress marker. A marker on
+// its own line at the end of the message is metadata; keeping it out of the
+// stream until the message ends means it never appears in Slack, even briefly.
+func (s *turnState) appendDecidedLocked(text string) bool {
+	if text == "" {
+		return false
+	}
+	s.messageTail += text
+	hold, ok := trailingMarkerHoldStart(s.messageTail)
+	if !ok {
+		if s.messageTail == "" {
+			return false
+		}
+		text = s.messageTail
+		s.messageTail = ""
+		return s.appendLocked(text)
+	}
+	if hold >= len(s.messageTail) {
+		return false
+	}
+	text = s.messageTail[:hold]
+	s.messageTail = s.messageTail[hold:]
+	return s.appendLocked(text)
 }
 
 // progressMarkerPrefix reports whether text seen so far could still be a
@@ -2050,14 +2082,18 @@ func containsCredentialLikeText(text string) bool {
 
 // finishMessageText decides how to treat the current assistant message. Leading
 // progress markers supply titles for upcoming tool starts even when prose
-// follows; a message made only of markers is not shown. A marker after prose
-// stays literal, so prose that quotes one is not altered.
+// follows; a message made only of markers is not shown. A marker block on its
+// own lines at the end of the message is also metadata and supplies its title,
+// while a marker between sentences stays literal, so prose that quotes one is
+// not altered.
 func (s *turnState) finishMessageText() {
 	s.mu.Lock()
 	raw := s.rawMessage.String()
 	s.rawMessage.Reset()
 	decided := s.messageDecided
 	s.messageDecided = false
+	tail := s.messageTail
+	s.messageTail = ""
 
 	var wrote bool
 	if !decided && raw != "" {
@@ -2072,6 +2108,9 @@ func (s *turnState) finishMessageText() {
 			if titles, ok := markerOnlyTitles(raw); ok {
 				s.queueProgressTitlesLocked(titles)
 				raw = ""
+			} else if titles, rest, consumed := consumeTrailingProgressMarkers(raw); consumed {
+				s.queueProgressTitlesLocked(titles)
+				raw = rest
 			} else if start, content, ok := trailingProgressMarker(raw); ok && !validProgressMarkerContent(content) {
 				// Preserve the old safety rule for an unfinished marker whose
 				// content is oversized or credential-like: drop that tail instead
@@ -2079,9 +2118,33 @@ func (s *turnState) finishMessageText() {
 				raw = raw[:start]
 			}
 		}
+	} else if tail != "" {
+		// The message was already streaming, so the tail is the held suffix that
+		// may still be a trailing marker. Use the whole message for fence
+		// detection: the fence may have opened before the held suffix.
+		full := s.currentMessage.String() + tail
+		if titles, rest, consumed := consumeTrailingProgressMarkers(full); consumed {
+			s.queueProgressTitlesLocked(titles)
+			current := s.currentMessage.String()
+			switch {
+			case rest == current:
+				tail = ""
+			case strings.HasPrefix(rest, current):
+				tail = rest[len(current):]
+			default:
+				// The held suffix cannot be reconciled with what already
+				// streamed; leave it out and let Finish correct the reply.
+				tail = ""
+			}
+		} else if start, content, ok := trailingProgressMarker(tail); ok && !validProgressMarkerContent(content) {
+			tail = tail[:start]
+		}
 	}
 	if raw != "" {
 		wrote = s.appendLocked(raw)
+	}
+	if strings.TrimSpace(tail) != "" {
+		wrote = s.appendLocked(tail) || wrote
 	}
 	s.mu.Unlock()
 	if wrote {
@@ -2092,8 +2155,10 @@ func (s *turnState) finishMessageText() {
 // consumeLeadingProgressMarkers removes complete progress markers at the start
 // of an assistant message and returns their titles. A marker at the start is
 // metadata even when prose follows, so the prose is shown and the marker is
-// not. A marker that appears after prose stays literal because it may be
-// quoted; markerOnlyTitles still handles a message made only of markers.
+// not. A marker after prose but not in a trailing marker block stays literal
+// because it may be quoted; markerOnlyTitles still handles a message made only
+// of markers, and consumeTrailingProgressMarkers handles an end-of-message
+// block.
 func consumeLeadingProgressMarkers(text string) (titles []string, rest string, consumed bool) {
 	rest = text
 	for {
@@ -2169,6 +2234,189 @@ func trailingProgressMarker(text string) (start int, content string, ok bool) {
 		}
 		offset = contentStart + end + len(progressMarkerClose)
 	}
+}
+
+// textLine is one line of an assistant message and its byte offsets in the
+// message. end excludes the newline (and a preceding carriage return).
+type textLine struct {
+	start   int
+	end     int
+	content string
+}
+
+func splitTextLines(text string) []textLine {
+	lines := make([]textLine, 0, strings.Count(text, "\n")+1)
+	start := 0
+	for i := 0; i <= len(text); i++ {
+		if i < len(text) && text[i] != '\n' {
+			continue
+		}
+		end := i
+		if end > start && text[end-1] == '\r' {
+			end--
+		}
+		lines = append(lines, textLine{start: start, end: end, content: text[start:end]})
+		start = i + 1
+	}
+	return lines
+}
+
+// fencedLines reports, for every line, whether the line is inside a fenced code
+// block. A marker quoted in a fence is not metadata.
+func fencedLines(lines []textLine) []bool {
+	inFence := make([]bool, len(lines))
+	fence := false
+	for i, line := range lines {
+		inFence[i] = fence
+		trimmed := strings.TrimSpace(line.content)
+		if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
+			fence = !fence
+		}
+	}
+	return inFence
+}
+
+// completeTrailingMarkerLine parses a line that consists only of complete
+// progress markers and spaces. ok is true even when a marker's content is not a
+// usable title, because the line is still metadata.
+func completeTrailingMarkerLine(line string) (titles []string, ok bool) {
+	trimmed := strings.TrimSpace(line)
+	for trimmed != "" {
+		if !strings.HasPrefix(trimmed, progressMarkerOpen) {
+			return nil, false
+		}
+		rest := trimmed[len(progressMarkerOpen):]
+		end := strings.Index(rest, progressMarkerClose)
+		if end < 0 {
+			return nil, false
+		}
+		titles = append(titles, progressMarkerTitle(rest[:end]))
+		trimmed = strings.TrimSpace(rest[end+len(progressMarkerClose):])
+	}
+	return titles, len(titles) > 0
+}
+
+// consumeTrailingProgressMarkers removes a block of complete progress markers
+// that ends an assistant message. A marker must occupy its own line: a marker
+// after prose on the same line is quoted text and stays literal. Blank lines
+// around the block and the whitespace that separates it from the prose are
+// removed with it.
+func consumeTrailingProgressMarkers(text string) (titles []string, rest string, consumed bool) {
+	lines := splitTextLines(text)
+	inFence := fencedLines(lines)
+	i := len(lines) - 1
+	for i >= 0 && strings.TrimSpace(lines[i].content) == "" {
+		i--
+	}
+	var groups [][]string
+	first := len(lines)
+	for i >= 0 {
+		if strings.TrimSpace(lines[i].content) == "" {
+			i--
+			continue
+		}
+		if inFence[i] {
+			break
+		}
+		lineTitles, ok := completeTrailingMarkerLine(lines[i].content)
+		if !ok {
+			break
+		}
+		groups = append(groups, lineTitles)
+		first = i
+		i--
+	}
+	if first == len(lines) {
+		return nil, text, false
+	}
+	start := lines[first].start
+	for start > 0 {
+		switch text[start-1] {
+		case ' ', '\t', '\r', '\n':
+			start--
+			continue
+		}
+		break
+	}
+	for j := len(groups) - 1; j >= 0; j-- {
+		for _, title := range groups[j] {
+			if title != "" {
+				titles = append(titles, title)
+			}
+		}
+	}
+	return titles, text[:start], true
+}
+
+// trailingMarkerHoldStart reports where a still-streaming message must stop
+// being rendered because the rest could become a trailing marker block. The
+// hold includes the whitespace that separates the block from the prose, so
+// consuming the marker also removes the dangling blank lines.
+func trailingMarkerHoldStart(text string) (int, bool) {
+	lines := splitTextLines(text)
+	i := len(lines) - 1
+	for i >= 0 && strings.TrimSpace(lines[i].content) == "" {
+		i--
+	}
+	if i < 0 || !trailingMarkerCandidateLine(lines[i].content) {
+		return 0, false
+	}
+	first := i
+	for i--; i >= 0; i-- {
+		if strings.TrimSpace(lines[i].content) == "" {
+			first = i
+			continue
+		}
+		if !trailingMarkerCandidateLine(lines[i].content) {
+			break
+		}
+		first = i
+	}
+	start := lines[first].start
+	for start > 0 {
+		switch text[start-1] {
+		case ' ', '\t', '\r', '\n':
+			start--
+			continue
+		}
+		break
+	}
+	return start, true
+}
+
+// trailingMarkerCandidateLine reports whether a line could still become a
+// trailing progress marker. A complete marker followed by other text on the
+// same line is ordinary prose; a partial marker is only held while its content
+// can still be a bounded single-line title.
+func trailingMarkerCandidateLine(line string) bool {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" {
+		return false
+	}
+	for trimmed != "" {
+		if strings.HasPrefix(trimmed, progressMarkerOpen) {
+			rest := trimmed[len(progressMarkerOpen):]
+			end := strings.Index(rest, progressMarkerClose)
+			if end < 0 {
+				return len([]rune(rest)) <= maxProgressTitleRunes+2
+			}
+			trimmed = strings.TrimSpace(rest[end+len(progressMarkerClose):])
+			continue
+		}
+		return progressMarkerPrefixSuffixLen(trimmed, progressMarkerOpen) == len(trimmed)
+	}
+	return true
+}
+
+// stripProgressMarkers removes marker metadata from a standalone text, used for
+// the authoritative answer and recovery. Leading markers and a trailing marker
+// block are metadata; a marker between sentences stays literal.
+func stripProgressMarkers(text string) string {
+	text = stripLeadingProgressMarkers(text)
+	if _, rest, consumed := consumeTrailingProgressMarkers(text); consumed {
+		return rest
+	}
+	return text
 }
 
 func validProgressMarkerContent(content string) bool {
@@ -2289,10 +2537,11 @@ func (s *turnState) signalText() {
 }
 
 func (s *turnState) replace(text string) {
-	text = stripLeadingProgressMarkers(text)
+	text = stripProgressMarkers(text)
 	s.mu.Lock()
 	s.rawMessage.Reset()
 	s.messageDecided = false
+	s.messageTail = ""
 	s.pendingProgress = nil
 	if text == "" {
 		s.mu.Unlock()
@@ -2366,6 +2615,7 @@ func (s *turnState) finish() {
 		s.terminal = true
 		s.rawMessage.Reset()
 		s.messageDecided = false
+		s.messageTail = ""
 		s.seenToolCalls.Clear()
 		s.seenToolEnds.Clear()
 		s.pendingProgress = nil
@@ -2410,7 +2660,7 @@ func (s *turnState) authoritativeText(final string) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	final = stripLeadingProgressMarkers(final)
+	final = stripProgressMarkers(final)
 	if final == "" {
 		return s.streamedText()
 	}

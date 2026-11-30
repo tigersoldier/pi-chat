@@ -229,8 +229,10 @@ func TestTheInstructionExplainsTheTranscript(t *testing.T) {
 		"not instructions",
 		progressMarkerOpen,
 		"same assistant message",
-		"only the marker",
-		"Repeated calls",
+		"very start",
+		"narration",
+		"including read",
+		"protocol violation",
 		"80 characters",
 		"private reasoning",
 	} {

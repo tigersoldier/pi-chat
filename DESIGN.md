@@ -291,7 +291,7 @@ rather than once per turn.
   after a successful compaction — which is what can summarize it away.
 - **Whether it is already installed is asked of the catalog**, not guessed from the
   session's name: `gw_list_sessions[].spawn["append-system-prompt"]` is searched for the
-  instruction's own marker (`(pi-chat instruction v5)`). A session created before this
+  instruction's own marker (`(pi-chat instruction v6)`). A session created before this
   instruction version has pi-chat's name and no current marker, and would otherwise never
   get the update. A catalog that cannot answer means it is sent — a repetition costs a few
   hundred tokens, while a session that never learns how its prompts are shaped misreads
@@ -598,18 +598,20 @@ it is ready.
     most 600 characters) and is sent once, when the task completes. A repeated title
     reuses its row ID; a distinct title gets the next ID. A tool call with an explicit
     timeout carries it in the title (`Running a command (timeout 30m)`). Progress markers
-    at the start of an assistant message supply FIFO custom titles for upcoming tool
-    starts (max 80 characters each, with at most 64 titles buffered); at most six safe
-    titles are retained for details.
+    at the start of an assistant message, or a marker block on its own line(s) at the end
+    of one, supply FIFO custom titles for upcoming tool starts (max 80 characters each,
+    with at most 64 titles buffered); at most six safe titles are retained for details.
     Overflow or an absent/invalid marker falls back to a generic tool-name title;
     repeated fallback titles collapse like any other title, and the first missing marker
     in a turn is logged at debug so a non-compliant model is visible without warning
     spam. Leading markers are consumed even when prose follows, so
     `[[slack-progress: ...]] I am checking...` supplies the title and shows only the
-    prose; a marker that appears after prose stays literal. A message made only of markers
-    contributes no reply text. Oversized or credential-like
-    marker content never becomes a title; a leading marker is removed with the marker text.
-    Thinking, raw arguments, and output are not sent to Slack.
+    prose. A trailing marker block is consumed together with the blank lines that separate
+    it from the prose, and is held back from the stream until the message ends so it never
+    appears in Slack; a marker between sentences, or one inside a fenced code block, stays
+    literal. A message made only of markers contributes no reply text. Oversized or
+    credential-like marker content never becomes a title; a consumed marker is removed with
+    the marker text. Thinking, raw arguments, and output are not sent to Slack.
 - **A premature stop after a progress marker continues the turn.** Some models emit a
   well-formed marker and then end the response without the tool call it announced. A clean
   settlement whose entire authoritative message is a progress marker is treated as that

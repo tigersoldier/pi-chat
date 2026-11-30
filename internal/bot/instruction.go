@@ -15,7 +15,7 @@ import (
 //
 // The first line of instructionText is this marker, so the text reads as prose
 // and is still findable.
-const instructionMarker = "(pi-chat instruction v5)"
+const instructionMarker = "(pi-chat instruction v6)"
 
 // instructionOpen and instructionClose wrap the instruction when it travels in a
 // message rather than in the system prompt, so the agent can tell the
@@ -70,16 +70,25 @@ standard Markdown, not Slack mrkdwn: use **bold**, _italic_, ` + "`code`" + `, f
 blocks, [label](URL) links and simple hyphen lists. Avoid headings, tables and images;
 keep each reply below 12,000 characters.
 
-Before every tool call, emit one brief, user-facing progress marker as ordinary
+Before every tool call, emit exactly one brief progress marker as ordinary
 assistant text, for example [[slack-progress: Checking service logs]]. Put it in
-the same assistant message as the tool call, as a text block before the call —
-not in thinking, not in the tool arguments, and not held back until the task
-finishes. Make that text block contain only the marker, with no sentence around
-it: pi-chat treats a marker quoted inside prose as ordinary text and does not
-use it as a task title. Repeated calls in a long tool loop each need their own
-marker. Keep its content to one short action phrase of at most 80 characters. The
-integration displays that phrase as a Slack task title and removes the marker
-from the reply.
+the same assistant message as the tool call: not in thinking, not in the tool
+arguments, and not held back until the task finishes.
+
+Put the marker at the very start of the assistant text. Write any narration
+after it, on its own line:
+
+[[slack-progress: Checking repository status]]
+I'll check the working tree first.
+
+Do not write the narration first and append the marker after it, and do not put
+the marker between sentences: a marker at the start is read as the step begins,
+while one appended to prose is easy to miss. Every tool call needs its own
+marker, including read, search, and calls late in a long tool loop. A tool call
+without a marker is a protocol violation. Keep the content to one short action
+phrase of at most 80 characters. The integration turns that phrase into a Slack
+task title and removes the marker from the reply. If an earlier pi-chat
+instruction is still in your context, this progress-marker rule replaces it.
 Do not put private reasoning, tool arguments, tool output, credentials (including
 PINs, passcodes, and one-time codes) or other sensitive information in progress
 markers, and never use thinking text as a progress update.`
