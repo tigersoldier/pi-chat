@@ -488,15 +488,24 @@ type renderer struct {
 	channel  string
 	threadTS string
 
-	mu        sync.Mutex
-	ts        string
-	text      strings.Builder
-	lastFlush time.Time
+	mu          sync.Mutex
+	ts          string
+	segmentOpen bool
+	endedText   string
+	text        strings.Builder
+	lastFlush   time.Time
 }
 
 func (r *renderer) Start(ctx context.Context) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.segmentOpen {
+		return nil
+	}
+	r.text.Reset()
+	r.endedText = ""
+	r.ts = ""
+	r.segmentOpen = true
 	ts, err := r.plat.post(ctx, r.channel, r.threadTS, placeholder)
 	if err != nil {
 		return err
@@ -504,6 +513,31 @@ func (r *renderer) Start(ctx context.Context) error {
 	r.ts = ts
 	r.lastFlush = time.Now()
 	return nil
+}
+
+// EndSegment finalizes the current visible assistant message. The next Start
+// posts a new message, so narration before a tool call is not merged with the
+// answer that follows it.
+func (r *renderer) EndSegment(ctx context.Context) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.segmentOpen {
+		return nil
+	}
+	var err error
+	if r.ts != "" {
+		err = r.flush(ctx)
+	} else if strings.TrimSpace(r.text.String()) != "" {
+		var ts string
+		ts, err = r.plat.post(ctx, r.channel, r.threadTS, r.text.String())
+		if err == nil {
+			r.ts = ts
+		}
+	}
+	r.endedText = r.text.String()
+	r.segmentOpen = false
+	r.text.Reset()
+	return err
 }
 
 // Progress names the message this renderer is writing into, so the core can
@@ -542,11 +576,17 @@ func (r *renderer) Finish(ctx context.Context, final string) error {
 	if final == "" {
 		final = r.text.String()
 	}
+	if final == "" {
+		return nil
+	}
 	r.text.Reset()
 	r.text.WriteString(final)
 
 	pieces := splitForSlack(final)
-	if r.ts == "" {
+	if !r.segmentOpen && final == r.endedText {
+		return nil
+	}
+	if r.ts == "" || !r.segmentOpen {
 		ts, err := r.plat.post(ctx, r.channel, r.threadTS, pieces[0])
 		if err != nil {
 			return fmt.Errorf("post the final answer: %w", err)
@@ -560,6 +600,7 @@ func (r *renderer) Finish(ctx context.Context, final string) error {
 			return fmt.Errorf("post the rest of a long answer: %w", err)
 		}
 	}
+	r.segmentOpen = false
 	r.lastFlush = time.Now()
 	return nil
 }
@@ -573,8 +614,9 @@ func (r *renderer) Fail(ctx context.Context, cause error) error {
 	text := failureText(r.text.String(), cause)
 	r.text.Reset()
 	r.text.WriteString(text)
-	if r.ts != "" {
+	if r.ts != "" && r.segmentOpen {
 		if err := r.flush(ctx); err == nil || !slack.IsCode(err, "message_not_found") {
+			r.segmentOpen = false
 			return err
 		}
 	}
@@ -585,6 +627,7 @@ func (r *renderer) Fail(ctx context.Context, cause error) error {
 		return fmt.Errorf("post failure message: %w", err)
 	}
 	r.ts = ts
+	r.segmentOpen = false
 	r.lastFlush = time.Now()
 	return nil
 }

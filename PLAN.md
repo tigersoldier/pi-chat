@@ -23,7 +23,7 @@ this worktree implements the M8 progress-report path. Live Slack acceptance rema
 | M4 — phase-1 MVP | **Done and verified live** on 2026-09-28: commands, allowlist refusals, SQLite thread state, provisioned project directories, cold/resume, startup GC (see M4 below) |
 | M5 — phase 2 | **In progress.** `/abort`, `/steer`, `/model`, `/stop`, interactive approvals, and `closed` status on delete are implemented; warm-session eviction/queueing, title updates, and stream fallback hardening remain |
 | M7 — context-aware agent sessions | **Planned.** Context, retention, and Slack-title ownership decisions remain |
-| M8 — long-task progress | **In progress.** Timeline-to-plan promotion, bounded task rows, throttled updates, processing-status renewal, interrupted-report recovery, and interactive approval by default are implemented and pass full Go/race tests plus `go vet`; feedback controls and live acceptance remain |
+| M8 — long-task progress | **In progress.** Per-assistant-message replies with a separate task/plan message, bounded task rows, throttled updates, processing-status renewal, interrupted-reply recovery, and interactive approval by default are implemented and pass full Go/race tests plus `go vet`; feedback controls and live acceptance remain |
 | Chat tools v1 | **Implemented, Go/race-tested, and loaded by the installed Pi RPC runtime; live Slack validation pending.** Opt-in extension, private UDS broker, durable session bindings, bounded read-only Slack tools |
 | Code | `internal/config`, `internal/store` (SQLite), `internal/workspace` (provisioning + git cleanup), `internal/bot` (core), `internal/slack` (adapter), `internal/chattools` (broker/extension), `cmd/pi-chatd`; tests in each package |
 | `pi-chatd` | Existing systemd user service is recorded as enabled at boot; this feature worktree has not been installed or live-tested |
@@ -606,22 +606,22 @@ user renames, and tests cover event parsing, search boundaries and source render
 
 ### M8 — Long-task progress and user controls
 
-- [x] Rotate the reply stream before Slack's 10-minute stream timeout, replaying the task
-      timeline into the new message, keeping the session `processing`, and restoring that
-      status if Slack finalized the old stream first. The closed segment's open card is
-      completed as *Continued in a new message* so it does not render as an error. The
+- [x] Render each visible assistant message as its own Slack reply, finalizing a narration
+      message when its tool call starts so it never merges into the answer. Rotate a long
+      reply segment before Slack's 10-minute stream timeout, keeping the session
+      `processing` and restoring that status if Slack finalized the old stream first. The
       12,000-character budget still defers to a bounded final patch at settlement;
       stop/cancel behavior is unchanged.
-- [x] Promote observed multi-step work to a plan (or a task card when Slack already closed
-      the stream), publishing at most 40 distinct titles plus one aggregate row. A repeated
-      safe title reuses its row and carries a count, so a single-tool loop stays a compact
-      card instead of a wall of identical rows. Leading progress markers are consumed even
-      when prose follows: the marker titles the step and the prose stays in the reply. Only
-      safe titles/status are exposed (never tool arguments, output, or private reasoning);
-      `chat.update` is coalesced to Slack's three-second cadence with a fresh `block_id` per
-      plan update, and the final answer is posted separately so the report stays visible.
-      Status `processing`/`suspended` is renewed before Slack's one-hour lease expires, and a
-      persisted in-flight message is marked interrupted before ingress after a restart.
+- [x] Post observed tool progress as its own Block Kit message: a task card for one step,
+      a plan for two or more, publishing at most 40 distinct titles plus one aggregate row.
+      A repeated safe title reuses its row and carries a count, so a single-tool loop stays
+      a compact card instead of a wall of identical rows. Progress markers supply the step
+      titles; unmarked calls fall back to a safe tool name. Only safe titles/status are
+      exposed (never tool arguments, output, or private reasoning); `chat.update` is
+      coalesced to Slack's three-second cadence with a fresh `block_id` per plan update. The
+      plan is never the reply segment, so it stays visible after the answer arrives. Status
+      `processing`/`suspended` is renewed before Slack's one-hour lease expires, and a
+      persisted in-flight reply segment is marked interrupted before ingress after a restart.
 - [ ] Add answer-level feedback controls and handle submissions without retaining response
       content by default.
 - [x] Make interactive approval the default for consequential tool actions, and keep

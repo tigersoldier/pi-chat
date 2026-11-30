@@ -748,7 +748,7 @@ waitForCompletion:
 			delivered = true
 		}
 	} else {
-		final := st.text()
+		final := st.lastMessageText()
 		if final != "" {
 			th.rememberAssistant(final)
 		}
@@ -817,7 +817,7 @@ func (th *thread) reconnectObservedTurn(ctx context.Context, st *turnState, befo
 				}
 				if reconciled {
 					if final == "" {
-						final = st.text()
+						final = st.lastMessageText()
 					}
 					th.rememberAssistant(final)
 				}
@@ -872,6 +872,7 @@ type turnState struct {
 	cancel                 context.CancelFunc
 	mu                     sync.Mutex
 	pending                strings.Builder // text not yet rendered
+	pendingEnds            []int           // offsets after a tool-call message
 	pendingTasks           []TaskProgress  // task updates not yet rendered
 	activeTasks            map[string]TaskProgress
 	progressStartsSent     map[string]bool
@@ -917,6 +918,7 @@ type turnState struct {
 	// follows; a marker quoted between sentences stays visible.
 	rawMessage     strings.Builder
 	messageDecided bool
+	segmentSealed  bool
 	// messageTail is the part of a decided message that could still be a
 	// trailing progress marker. It is held back from the renderer until the
 	// marker is completed or the message ends, so a marker on its own line at
@@ -927,6 +929,7 @@ type turnState struct {
 	outcome turnOutcome
 
 	messages       []string        // completed assistant messages with visible text
+	messageOpen    bool            // a message_start has begun the current message
 	currentMessage strings.Builder // visible text in the current assistant message
 	shown          strings.Builder // text already handed to a renderer
 	work           bool
@@ -1020,6 +1023,9 @@ func (s *turnState) rearmForContinuation() {
 	s.rawMessage.Reset()
 	s.messageDecided = false
 	s.messageTail = ""
+	s.segmentSealed = false
+	s.messageOpen = false
+	s.pendingEnds = nil
 	s.pendingProgress = nil
 	s.currentMessage.Reset()
 	s.work = false
@@ -1164,7 +1170,8 @@ func (s *turnState) feed(ev gwclient.Event, log *slog.Logger) bool {
 		// message_end carries the authoritative final message, including the
 		// stopReason and errorMessage of an assistant message that failed.
 		s.finishMessageText()
-		s.recordAssistantEnd(ev)
+		stopReason, assistant := s.recordAssistantEnd(ev)
+		s.sealMessageSegment(stopReason, assistant)
 
 	case "queue_update":
 		// pi reports the complete steering queue whenever it changes. A text
@@ -2497,14 +2504,37 @@ func (s *turnState) takeTaskUpdates() []TaskProgress {
 	return updates
 }
 
+// sealMessageSegment marks the boundary after an assistant message that ended
+// in a tool call, so the renderer finalizes that message instead of appending
+// the next narration to it. A textless message (only markers) has no segment.
+func (s *turnState) sealMessageSegment(stopReason string, assistant bool) {
+	if !assistant || stopReason != "toolUse" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.currentMessage.Len() == 0 || s.segmentSealed {
+		return
+	}
+	s.pendingEnds = append(s.pendingEnds, s.pending.Len())
+	s.segmentSealed = true
+}
+
 func (s *turnState) startMessage() {
 	s.finishMessageText()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.currentMessage.Len() > 0 {
+		// message_end normally seals a tool-call message. A missing frame must
+		// not merge it into the next assistant message.
+		if !s.segmentSealed {
+			s.pendingEnds = append(s.pendingEnds, s.pending.Len())
+		}
 		s.messages = append(s.messages, s.currentMessage.String())
 		s.currentMessage.Reset()
 	}
+	s.messageOpen = true
+	s.segmentSealed = false
 }
 
 func (s *turnState) append(delta string) {
@@ -2523,9 +2553,6 @@ func (s *turnState) appendLocked(delta string) bool {
 	if delta == "" {
 		return false
 	}
-	if s.currentMessage.Len() == 0 && len(s.messages) > 0 {
-		s.pending.WriteString(assistantMessageSeparator)
-	}
 	s.pending.WriteString(delta)
 	s.currentMessage.WriteString(delta)
 	return true
@@ -2542,6 +2569,9 @@ func (s *turnState) replace(text string) {
 	s.rawMessage.Reset()
 	s.messageDecided = false
 	s.messageTail = ""
+	s.segmentSealed = false
+	s.messageOpen = true
+	s.pendingEnds = nil
 	s.pendingProgress = nil
 	if text == "" {
 		s.mu.Unlock()
@@ -2616,6 +2646,9 @@ func (s *turnState) finish() {
 		s.rawMessage.Reset()
 		s.messageDecided = false
 		s.messageTail = ""
+		s.segmentSealed = false
+		s.messageOpen = false
+		s.pendingEnds = nil
 		s.seenToolCalls.Clear()
 		s.seenToolEnds.Clear()
 		s.pendingProgress = nil
@@ -2653,21 +2686,45 @@ func (s *turnState) text() string {
 	return s.streamedText()
 }
 
-// authoritativeText combines earlier streamed assistant messages with the
-// gateway's authoritative text for the last one. An empty final falls back to
-// the full stream, which is all that is available when reading it back failed.
+// authoritativeText returns the gateway's authoritative text for the last
+// assistant message. Earlier messages were narration and are already rendered
+// as their own messages, so joining them here would repeat them in the answer.
+// An empty final falls back to the last streamed message.
 func (s *turnState) authoritativeText(final string) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	final = stripProgressMarkers(final)
 	if final == "" {
-		return s.streamedText()
+		return s.lastMessageTextLocked()
 	}
-	if len(s.messages) == 0 {
-		return final
+	return final
+}
+
+// lastMessageTextLocked is the text of the last assistant message only, while
+// the mutex is held.
+func (s *turnState) lastMessageTextLocked() string {
+	if s.currentMessage.Len() > 0 {
+		return s.currentMessage.String()
 	}
-	return strings.Join(s.messages, assistantMessageSeparator) + assistantMessageSeparator + final
+	if s.messageOpen {
+		// The last message has begun but produced no visible text (for example
+		// one made only of progress markers). An earlier narration is not an
+		// answer for it.
+		return ""
+	}
+	if n := len(s.messages); n > 0 {
+		return s.messages[n-1]
+	}
+	return ""
+}
+
+// lastMessageText is the text of the last assistant message only. Narration
+// messages are separate Slack messages and must not be folded into the answer.
+func (s *turnState) lastMessageText() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lastMessageTextLocked()
 }
 
 // streamedText joins all streamed message text while the mutex is held.
@@ -2688,7 +2745,48 @@ func (s *turnState) streamedText() string {
 func (s *turnState) hasPending() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.pending.Len() > 0 || len(s.pendingTasks) > 0
+	return s.pending.Len() > 0 || len(s.pendingEnds) > 0 || len(s.pendingTasks) > 0
+}
+
+// renderSegment is visible text from one assistant message. end marks a message
+// that ended in a tool call: the renderer must finalize that message before the
+// next segment starts.
+type renderSegment struct {
+	text string
+	end  bool
+}
+
+type renderBatch struct {
+	segments []renderSegment
+}
+
+// takeRenderBatch returns and clears the text and message boundaries produced
+// since the last call. Boundaries are byte offsets in the pending text, so text
+// from several messages that completed within one render tick stays separate.
+func (s *turnState) takeRenderBatch() renderBatch {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	text := s.pending.String()
+	s.pending.Reset()
+	ends := s.pendingEnds
+	s.pendingEnds = nil
+	var out renderBatch
+	prev := 0
+	for _, at := range ends {
+		if at < prev {
+			at = prev
+		}
+		if at > len(text) {
+			at = len(text)
+		}
+		out.segments = append(out.segments, renderSegment{text: text[prev:at], end: true})
+		prev = at
+	}
+	if prev < len(text) {
+		out.segments = append(out.segments, renderSegment{text: text[prev:]})
+	}
+	s.shown.WriteString(text)
+	return out
 }
 
 func (s *turnState) hasPendingTaskUpdates() bool {
@@ -2703,6 +2801,7 @@ func (s *turnState) takePending() string {
 	defer s.mu.Unlock()
 	out := s.pending.String()
 	s.pending.Reset()
+	s.pendingEnds = nil
 	s.shown.WriteString(out)
 	return out
 }
@@ -2929,27 +3028,42 @@ func (th *thread) flush(ctx context.Context, st *turnState, r Renderer) func() {
 					th.noteProgress(renderCtx, r)
 				}
 			}
-			delta := st.takePending()
-			if delta == "" {
-				return
-			}
-			if !started && !startAttempted {
-				startAttempted = true
-				if err := r.Start(renderCtx); err != nil {
-					// Keep the text in the renderer even without a reply handle,
-					// so a later Finish or Fail can still present it.
-					th.log.Warn("cannot start the reply", "error", err)
-				} else {
-					started = true
+			batch := st.takeRenderBatch()
+			for _, segment := range batch.segments {
+				if segment.text != "" {
+					if !started && !startAttempted {
+						startAttempted = true
+						if err := r.Start(renderCtx); err != nil {
+							// Keep the text in the renderer even without a reply
+							// handle, so EndSegment, Finish or Fail can present it.
+							th.log.Warn("cannot start the reply", "error", err)
+						} else {
+							started = true
+							th.noteProgress(renderCtx, r)
+						}
+					}
+					if err := r.Delta(renderCtx, segment.text); err != nil {
+						th.log.Warn("cannot update the reply", "error", err)
+					}
+					// A renderer may rotate its native stream while rendering
+					// text. The handle is the durable restart target.
 					th.noteProgress(renderCtx, r)
 				}
+				if segment.end {
+					// A textless boundary closes a message whose text was
+					// flushed in an earlier tick.
+					if err := r.EndSegment(renderCtx); err != nil {
+						th.log.Warn("cannot finish the reply segment", "error", err)
+						th.noteProgress(renderCtx, r)
+					} else {
+						// The message is terminal; a crash now must not mark it
+						// as an interrupted reply.
+						th.clearProgress(renderCtx, r)
+					}
+					started = false
+					startAttempted = false
+				}
 			}
-			if err := r.Delta(renderCtx, delta); err != nil {
-				th.log.Warn("cannot update the reply", "error", err)
-			}
-			// A renderer may rotate its native stream while rendering text. The
-			// handle is part of the durable restart target, so persist a change.
-			th.noteProgress(renderCtx, r)
 		}
 
 		ticker := time.NewTicker(time.Duration(th.b.cfg.Render.FlushMS) * time.Millisecond)
@@ -2977,7 +3091,7 @@ func (th *thread) flush(ctx context.Context, st *turnState, r Renderer) func() {
 					err := ticker.Tick(tickCtx)
 					cancelTick()
 					if err != nil {
-						th.log.Warn("cannot refresh the reply while the turn runs",
+						th.log.Warn("cannot refresh the turn's Slack UI while it runs",
 							"thread", th.key, "error", err)
 					}
 					// Rotation happens on this cadence, without any text or task
