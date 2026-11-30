@@ -51,26 +51,27 @@ func assistantEndFromJSON(raw json.RawMessage) (assistantEnd, bool) {
 // get_last_assistant_text is text-only, so a failed assistant message has no
 // text to read back; its stopReason and errorMessage are the only explanation
 // available to the turn.
-func (s *turnState) recordAssistantEnd(ev gwclient.Event) {
+func (s *turnState) recordAssistantEnd(ev gwclient.Event) (stopReason string, assistant bool) {
 	var end struct {
 		Message json.RawMessage `json:"message"`
 	}
 	if ev.Unmarshal(&end) != nil {
-		return
+		return "", false
 	}
 	message, ok := assistantEndFromJSON(end.Message)
 	if !ok {
-		return
+		return "", false
 	}
 	detail := compactTurnError(message.errorMessage)
 	s.mu.Lock()
 	if !s.started {
 		s.mu.Unlock()
-		return
+		return "", false
 	}
 	s.outcome.stopReason = message.stopReason
 	s.outcome.errorMessage = detail
 	s.mu.Unlock()
+	return message.stopReason, true
 }
 
 // recordAgentEnd is the fallback for a reconnect or replay that lost the

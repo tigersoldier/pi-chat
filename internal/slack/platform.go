@@ -36,17 +36,6 @@ const (
 	// https://docs.slack.dev/reference/methods/chat.startStream#timeout
 	streamRotateAfter = 9 * time.Minute
 
-	// rotationContinuationTitle labels the task cards in a segment that is being
-	// closed. Slack marks still-open tasks as errors when their stream stops;
-	// completing them with this title keeps that error out of the thread while
-	// the live cards continue in the replacement stream.
-	rotationContinuationTitle = "Continued in a new message"
-
-	// promotionContinuationTitle does the same for a card whose stream is being
-	// replaced by a plan report in the same message. The report update follows
-	// immediately; this title is what remains if that update fails.
-	promotionContinuationTitle = "Progress moved to a plan"
-
 	replyTooLongNotice = "Slack rejected this reply as too long. Please ask for a shorter version."
 )
 
@@ -577,9 +566,9 @@ func (r *renderer) setStreamState(next streamState, reason string) {
 	}
 }
 
-// renderer writes one turn into one thread. Streaming is preferred for short
-// work, with a Block Kit task/plan report for multi-step or stream-closed work;
-// patching remains the fallback for ordinary answers (DESIGN.md §6).
+// renderer writes one reply turn into one thread. Every visible assistant
+// message is its own Slack message; the plan/task progress is a separate message
+// so an answer can never absorb the tool timeline (DESIGN.md §6).
 type renderer struct {
 	platform *Platform
 	api      *API
@@ -591,46 +580,64 @@ type renderer struct {
 	recipientTeam string
 	wantStream    bool
 
-	mu                       sync.Mutex
-	ts                       string
-	streamState              streamState
-	streamAttempted          bool
-	streamStartedAt          time.Time
-	streamTextIncomplete     bool
-	progressTasks            map[string]bot.TaskProgress
-	progressTaskOrder        []string
-	progressSummary          bot.TaskProgress
-	hasProgressSummary       bool
-	progressReport           bool
-	progressReportDirty      bool
-	progressReportVersion    int
-	lastProgressReportUpdate time.Time
-	text                     strings.Builder
+	mu sync.Mutex
 
-	// tasks keeps the latest state of every task card so a rotated stream can
-	// start with the timeline the previous message was showing instead of an
-	// empty one.
-	tasks     map[string]streamPayloadChunk
-	taskOrder []string
+	// Current reply message. ts is the last message this turn wrote; it is kept
+	// after EndSegment so Finish can clear the restart handle.
+	ts                   string
+	segmentOpen          bool
+	streamState          streamState
+	streamAttempted      bool
+	streamStartedAt      time.Time
+	streamTextIncomplete bool
+	endedText            string
+	text                 strings.Builder
+
+	// The progress report is a normal Block Kit message updated in place. It is
+	// never the reply segment, so a task card or plan stays in the thread after
+	// the answer arrives.
+	progressTS         string
+	progressTasks      map[string]bot.TaskProgress
+	progressTaskOrder  []string
+	progressSummary    bot.TaskProgress
+	hasProgressSummary bool
+	progressDirty      bool
+	progressVersion    int
+	lastProgressUpdate time.Time
 }
 
 func (r *renderer) Start(ctx context.Context) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-
-	if r.ts != "" {
-		return nil // A task update may already have opened the stream.
+	if r.segmentOpen {
+		return nil
 	}
-	if r.wantStream && !r.streamAttempted {
+	return r.startSegmentLocked(ctx)
+}
+
+// startSegmentLocked begins a new reply message. Start may fail without a
+// message handle; the text is retained so EndSegment can still post it.
+func (r *renderer) startSegmentLocked(ctx context.Context) error {
+	r.text.Reset()
+	r.endedText = ""
+	r.ts = ""
+	r.streamState = streamNone
+	r.streamAttempted = false
+	r.streamStartedAt = time.Time{}
+	r.streamTextIncomplete = false
+	r.segmentOpen = true
+	if r.wantStream {
 		r.streamAttempted = true
-		ts, err := r.startStream(ctx, nil)
+		ts, err := r.startStream(ctx)
 		if err == nil {
 			r.ts = ts
 			r.streamStartedAt = time.Now()
 			r.setStreamState(streamActive, "start_stream")
 			return nil
 		}
-		r.log.Warn("cannot stream into this thread; patching one message instead", "error", err)
+		if r.log != nil {
+			r.log.Warn("cannot stream into this thread; patching this message instead", "error", err)
+		}
 	}
 	ts, err := r.api.PostMarkdownMessage(ctx, r.channel, r.threadTS, placeholder)
 	if err != nil {
@@ -640,16 +647,16 @@ func (r *renderer) Start(ctx context.Context) error {
 	return nil
 }
 
-func (r *renderer) startStream(ctx context.Context, chunks []streamPayloadChunk) (string, error) {
+func (r *renderer) startStream(ctx context.Context) (string, error) {
 	// Slack documents the recipient as required "when streaming to channels",
 	// and pi-chat always streams into a thread. Send it when we have it, and
 	// retry without it rather than giving up over a field Slack may not want.
 	withRecipient := r.recipientUser != "" && !r.platform.recipientRefused.Load()
 	recipientUser, recipientTeam := r.recipientFields(withRecipient)
-	ts, err := r.api.StartStream(ctx, r.channel, r.threadTS, recipientUser, recipientTeam, chunks)
+	ts, err := r.api.StartStream(ctx, r.channel, r.threadTS, recipientUser, recipientTeam, nil)
 	if err != nil && withRecipient {
 		r.log.Warn("streaming with a recipient was refused; retrying without one", "error", err)
-		ts, err = r.api.StartStream(ctx, r.channel, r.threadTS, "", "", chunks)
+		ts, err = r.api.StartStream(ctx, r.channel, r.threadTS, "", "", nil)
 		if err == nil {
 			r.platform.recipientRefused.Store(true)
 		}
@@ -657,17 +664,15 @@ func (r *renderer) startStream(ctx context.Context, chunks []streamPayloadChunk)
 	return ts, err
 }
 
-// UpdateTasks sends simple progress through Slack's native task timeline and
-// promotes observed multi-step work to a Block Kit report. A task may start the
-// stream before visible text, and multi-step work may post a report without an
-// answer placeholder. Batching and the report's update cadence coalesce fast
-// tool activity; progress failures never prevent the ordinary final answer.
+// UpdateTasks posts or updates the separate progress message. It never opens a
+// reply stream: a task card or plan is not an answer. Progress failures never
+// prevent the ordinary final answer.
 func (r *renderer) UpdateTasks(ctx context.Context, updates []bot.TaskProgress) error {
 	if len(updates) == 0 {
 		return nil
 	}
 	for _, update := range updates {
-		if _, err := taskUpdateChunk(update); err != nil {
+		if err := validateTaskProgress(update); err != nil {
 			return err
 		}
 	}
@@ -696,102 +701,36 @@ func (r *renderer) UpdateTasks(ctx context.Context, updates []bot.TaskProgress) 
 		}
 		r.progressTasks[update.ID] = update
 	}
-
-	if r.progressReport {
-		r.progressReportDirty = r.progressReportDirty || changed
-		return r.updateProgressReportLocked(ctx, false)
-	}
-	if len(r.progressTasks) >= 2 {
-		return r.promoteProgressReportLocked(ctx)
-	}
-	if r.streamState == streamClosed || r.streamState == streamUnknown {
-		return r.promoteProgressReportLocked(ctx)
-	}
-	if !r.wantStream {
+	if !changed {
 		return nil
 	}
-
-	var timeline []bot.TaskProgress
-	for _, update := range updates {
-		if update.ID == botProgressSummaryID {
-			timeline = append(timeline, update)
-		}
-	}
-	if !r.hasProgressSummary && len(r.progressTasks) == 1 {
-		for _, update := range updates {
-			if update.ID != botProgressSummaryID {
-				timeline = append(timeline, update)
-			}
-		}
-	}
-	if len(timeline) == 0 {
-		return nil
-	}
-	chunks := make([]streamPayloadChunk, 0, len(timeline))
-	for _, update := range timeline {
-		chunk, err := taskUpdateChunk(update)
-		if err != nil {
-			return err
-		}
-		chunks = append(chunks, chunk)
-	}
-	if r.ts == "" {
-		if r.streamAttempted {
-			return nil
-		}
-		r.streamAttempted = true
-		ts, err := r.startStream(ctx, chunks)
-		if err != nil {
-			return fmt.Errorf("start task stream: %w", err)
-		}
-		r.ts = ts
-		r.streamStartedAt = time.Now()
-		r.rememberTasks(chunks)
-		r.setStreamState(streamActive, "task_start_stream")
-		return nil
-	}
-	if r.rotationDue(time.Now()) {
-		if err := r.rotate(ctx); err != nil {
-			// Progress is best-effort: the text path still patches the reply,
-			// and a failed rotation must not fail the turn.
-			return nil
-		}
-	}
-	if r.streamState != streamActive {
-		return nil
-	}
-	if err := r.api.AppendStream(ctx, r.channel, r.ts, chunks); err != nil {
-		r.noteAppendFailure(err)
-		if r.log != nil {
-			r.log.Warn("Slack task progress append failed",
-				"message_ts", r.ts,
-				"task_update_chunks", len(chunks),
-				"task_update_text_bytes", taskUpdateTextBytes(chunks),
-				"error", err)
-		}
-		if r.streamState == streamClosed {
-			return r.promoteProgressReportLocked(ctx)
-		}
-		return fmt.Errorf("append task updates: %w", err)
-	}
-	r.rememberTasks(chunks)
-	return nil
+	r.progressDirty = true
+	return r.updateProgressLocked(ctx, false)
 }
 
-// rotationDue reports whether the open stream is old enough to rotate before
-// Slack's 10-minute stream timeout. A renderer that never streamed (or that
-// already fell back to patching) has nothing to rotate.
+func validateTaskProgress(update bot.TaskProgress) error {
+	if update.ID == "" || update.Title == "" {
+		return errors.New("task update requires an ID and title")
+	}
+	switch update.Status {
+	case bot.TaskInProgress, bot.TaskComplete, bot.TaskError:
+		return nil
+	default:
+		return fmt.Errorf("unsupported task status %q", update.Status)
+	}
+}
+
+// rotationDue reports whether the open reply segment is old enough to rotate
+// before Slack's 10-minute stream timeout.
 func (r *renderer) rotationDue(now time.Time) bool {
-	if !r.wantStream || r.ts == "" || r.streamStartedAt.IsZero() {
+	if !r.wantStream || !r.segmentOpen || r.ts == "" || r.streamStartedAt.IsZero() {
 		return false
 	}
 	return !now.Before(r.streamStartedAt.Add(streamRotateAfter))
 }
 
-// Tick implements bot.TurnTicker. The core calls it on the render cadence. It
-// rotates a native stream before its platform closes it, and flushes a report
-// held back by the update interval so a throttled change cannot leave the plan
-// showing an old state until the next tool event.
+// Tick implements bot.TurnTicker. It rotates the current reply stream before
+// Slack closes it and flushes a progress update held by the chat.update pacing.
 func (r *renderer) Tick(ctx context.Context) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -800,21 +739,16 @@ func (r *renderer) Tick(ctx context.Context) error {
 			return err
 		}
 	}
-	if r.progressReport && r.progressReportDirty {
-		return r.updateProgressReportLocked(ctx, false)
+	if r.progressDirty {
+		return r.updateProgressLocked(ctx, false)
 	}
 	return nil
 }
 
-// rotate closes the current stream and opens a new one in the same thread.
-// Slack finalizes a stream 10 minutes after chat.startStream (appends do not
-// extend it), moves the agent session to active, and rejects later appends
-// with message_not_in_streaming_state. A turn that runs longer would otherwise
-// lose its progress timeline and stop control while the agent keeps working.
-//
-// The previous message keeps what it streamed. The new message starts with the
-// current task cards, receives only text produced after this point, and becomes
-// the target Finish corrects with the authoritative answer.
+// rotate closes the current reply stream and opens a new one in the same thread.
+// Slack finalizes a stream 10 minutes after chat.startStream; a long message
+// would otherwise lose its text and control. The previous message keeps what it
+// streamed; the newest one is what Finish corrects with the authoritative answer.
 func (r *renderer) rotate(ctx context.Context) error {
 	if r.ts == "" {
 		return nil
@@ -822,7 +756,6 @@ func (r *renderer) rotate(ctx context.Context) error {
 	previous := r.ts
 	expired := false
 	if r.streamMayBeActive() {
-		r.closeOldTasks(ctx, rotationContinuationTitle)
 		err := r.api.StopStream(ctx, r.channel, previous, "processing")
 		switch {
 		case err == nil:
@@ -833,7 +766,7 @@ func (r *renderer) rotate(ctx context.Context) error {
 			r.setStreamState(streamClosed, "rotation_found_expired")
 		default:
 			// Closure is unconfirmed. The next stream is still the only way to
-			// keep progress flowing, but keep the uncertainty in the state.
+			// keep the reply live, but keep the uncertainty in the state.
 			r.setStreamState(streamUnknown, "rotation_stop_failed")
 			if r.log != nil {
 				r.log.Warn("cannot close the previous Slack reply stream before rotating",
@@ -844,11 +777,10 @@ func (r *renderer) rotate(ctx context.Context) error {
 		expired = true
 	}
 
-	chunks := r.taskChunks()
-	ts, err := r.startStream(ctx, chunks)
+	ts, err := r.startStream(ctx)
 	if err != nil {
-		// The finalized message still carries the answer. Progress updates
-		// stop, but a rotation failure must not fail the turn.
+		// The finalized message still carries the text. Progress updates stop,
+		// but a rotation failure must not fail the turn.
 		r.wantStream = false
 		if r.log != nil {
 			r.log.Warn("cannot open another Slack stream; patching the reply instead",
@@ -874,7 +806,6 @@ func (r *renderer) rotate(ctx context.Context) error {
 		r.log.Info("rotated the Slack reply stream to keep a long turn live",
 			"previous_message_ts", previous,
 			"message_ts", ts,
-			"task_chunks", len(chunks),
 			"expired", expired)
 	}
 	return nil
@@ -882,10 +813,18 @@ func (r *renderer) rotate(ctx context.Context) error {
 
 const botProgressSummaryID = "turn-progress"
 
-func (r *renderer) progressReportTasksLocked() []bot.TaskProgress {
-	if len(r.progressTaskOrder) == 0 {
+// progressDisplayTasksLocked is what the progress message shows. One observed
+// step uses the compact summary task card; two or more become a plan with one
+// row per step.
+func (r *renderer) progressDisplayTasksLocked() []bot.TaskProgress {
+	if len(r.progressTaskOrder) <= 1 {
 		if r.hasProgressSummary {
 			return []bot.TaskProgress{r.progressSummary}
+		}
+		if len(r.progressTaskOrder) == 1 {
+			if task, ok := r.progressTasks[r.progressTaskOrder[0]]; ok {
+				return []bot.TaskProgress{task}
+			}
 		}
 		return nil
 	}
@@ -898,7 +837,7 @@ func (r *renderer) progressReportTasksLocked() []bot.TaskProgress {
 	return tasks
 }
 
-func (r *renderer) progressReportTitleLocked() string {
+func (r *renderer) progressTitleLocked() string {
 	if r.hasProgressSummary && r.progressSummary.Status != bot.TaskInProgress && r.progressSummary.Title != "" {
 		return r.progressSummary.Title
 	}
@@ -916,127 +855,36 @@ func (r *renderer) progressReportTitleLocked() string {
 	return "Work in progress"
 }
 
-func (r *renderer) progressReportFallbackLocked() string {
-	return r.progressReportTitleLocked()
+func (r *renderer) progressFallbackLocked() string {
+	return r.progressTitleLocked()
 }
 
-// promoteProgressReport stops streaming into the reply and replaces it with a
-// durable task card or plan. The final answer is posted separately so the
-// report remains visible after the work finishes.
-func (r *renderer) promoteProgressReportLocked(ctx context.Context) error {
-	if r.progressReport {
-		return nil
-	}
-	tasks := r.progressReportTasksLocked()
-	if len(tasks) == 0 {
-		return nil
-	}
-	blockID := fmt.Sprintf("pi-progress-%d", r.progressReportVersion+1)
-	blocks := progressBlocks(blockID, r.progressReportTitleLocked(), tasks)
-	fallback := r.progressReportFallbackLocked()
-
-	if r.ts == "" {
-		ts, err := r.api.PostBlocks(ctx, r.channel, r.threadTS, fallback, blocks)
+// updateProgressLocked posts the progress message on first use and updates it in
+// place afterwards. Slack recommends pacing chat.update; non-forced callers
+// leave dirty state for a later tick, while Finish and Fail wait out the pacing
+// interval for the terminal summary.
+func (r *renderer) updateProgressLocked(ctx context.Context, force bool) error {
+	if r.progressTS == "" {
+		tasks := r.progressDisplayTasksLocked()
+		if len(tasks) == 0 {
+			return nil
+		}
+		blocks := progressBlocks("pi-progress-1", r.progressTitleLocked(), tasks)
+		ts, err := r.api.PostBlocks(ctx, r.channel, r.threadTS, r.progressFallbackLocked(), blocks)
 		if err != nil {
-			return fmt.Errorf("post progress report: %w", err)
+			return fmt.Errorf("post the progress report: %w", err)
 		}
-		r.ts = ts
-	} else {
-		if r.streamMayBeActive() {
-			// Slack marks open cards as errors when their stream stops. The plan
-			// update below normally replaces them immediately; close them first so
-			// a failed update does not leave an error behind.
-			r.closeOldTasks(ctx, promotionContinuationTitle)
-			if err := r.stopStreamWithStatus(ctx, "processing"); err != nil {
-				return fmt.Errorf("stop the reply stream before promoting progress: %w", err)
-			}
-		}
-		if err := r.api.UpdateBlocks(ctx, r.channel, r.ts, fallback, blocks); err != nil {
-			return fmt.Errorf("promote the reply to a progress report: %w", err)
-		}
-	}
-	// The reply is no longer a stream: it is a Block Kit message updated in
-	// place. Disable rotation so Tick does not try to rotate it.
-	r.wantStream = false
-	r.progressReport = true
-	r.progressReportDirty = false
-	r.progressReportVersion++
-	r.lastProgressReportUpdate = time.Now()
-	if err := r.platform.SetStatus(ctx, bot.Thread{Channel: r.channel, ThreadTS: r.threadTS}, bot.StatusBusy); err != nil && r.log != nil {
-		r.log.Debug("cannot keep the promoted progress report processing", "error", err)
-	}
-	return nil
-}
-
-// closeOldTasks marks the current segment's open task cards complete before
-// its stream is stopped, using title to say where the work continues. The task
-// cache is deliberately left unchanged: a replacement stream replays the live
-// in-progress cards from taskChunks().
-func (r *renderer) closeOldTasks(ctx context.Context, title string) {
-	updates := make([]streamPayloadChunk, 0, len(r.taskOrder))
-	for _, chunk := range r.taskChunks() {
-		if chunk.Status != string(bot.TaskInProgress) {
-			continue
-		}
-		chunk.Status = string(bot.TaskComplete)
-		chunk.Title = title
-		chunk.Details = ""
-		updates = append(updates, chunk)
-	}
-	if len(updates) == 0 {
-		return
-	}
-	if err := r.api.AppendStream(ctx, r.channel, r.ts, updates); err != nil {
-		if r.log != nil {
-			r.log.Warn("cannot close the previous stream's task cards",
-				"message_ts", r.ts, "task_update_chunks", len(updates), "error", err)
-		}
-		return
-	}
-	if r.log != nil {
-		r.log.Debug("closed the previous stream's task cards",
-			"message_ts", r.ts, "task_update_chunks", len(updates))
-	}
-}
-
-// rememberTasks keeps the latest card state for each task ID so a rotated
-// stream can reproduce the timeline.
-func (r *renderer) rememberTasks(chunks []streamPayloadChunk) {
-	if len(chunks) == 0 {
-		return
-	}
-	if r.tasks == nil {
-		r.tasks = make(map[string]streamPayloadChunk, len(chunks))
-	}
-	for _, chunk := range chunks {
-		if _, exists := r.tasks[chunk.ID]; !exists {
-			r.taskOrder = append(r.taskOrder, chunk.ID)
-		}
-		r.tasks[chunk.ID] = chunk
-	}
-}
-
-// taskChunks returns the last known state of every task in the order it first
-// appeared.
-func (r *renderer) taskChunks() []streamPayloadChunk {
-	out := make([]streamPayloadChunk, 0, len(r.taskOrder))
-	for _, id := range r.taskOrder {
-		if chunk, ok := r.tasks[id]; ok {
-			out = append(out, chunk)
-		}
-	}
-	return out
-}
-
-// updateProgressReportLocked coalesces task churn and honors Slack's per-message
-// chat.update pacing. A forced terminal update waits only for the remaining
-// interval; callers may still deliver the final answer if that update fails.
-func (r *renderer) updateProgressReportLocked(ctx context.Context, force bool) error {
-	if !r.progressReport || !r.progressReportDirty {
+		r.progressTS = ts
+		r.progressVersion = 1
+		r.lastProgressUpdate = time.Now()
+		r.progressDirty = false
 		return nil
 	}
-	if !r.lastProgressReportUpdate.IsZero() {
-		wait := progressReportUpdateInterval - time.Since(r.lastProgressReportUpdate)
+	if !r.progressDirty {
+		return nil
+	}
+	if !r.lastProgressUpdate.IsZero() {
+		wait := progressReportUpdateInterval - time.Since(r.lastProgressUpdate)
 		if wait > 0 {
 			if !force {
 				return nil
@@ -1050,44 +898,24 @@ func (r *renderer) updateProgressReportLocked(ctx context.Context, force bool) e
 			}
 		}
 	}
-	blocks := progressBlocks(
-		fmt.Sprintf("pi-progress-%d", r.progressReportVersion+1),
-		r.progressReportTitleLocked(), r.progressReportTasksLocked())
-	if err := r.api.UpdateBlocks(ctx, r.channel, r.ts, r.progressReportFallbackLocked(), blocks); err != nil {
-		return fmt.Errorf("update progress report: %w", err)
+	tasks := r.progressDisplayTasksLocked()
+	if len(tasks) == 0 {
+		return nil
 	}
-	r.progressReportVersion++
-	r.lastProgressReportUpdate = time.Now()
-	r.progressReportDirty = false
+	blocks := progressBlocks(
+		fmt.Sprintf("pi-progress-%d", r.progressVersion+1),
+		r.progressTitleLocked(), tasks)
+	if err := r.api.UpdateBlocks(ctx, r.channel, r.progressTS, r.progressFallbackLocked(), blocks); err != nil {
+		return fmt.Errorf("update the progress report: %w", err)
+	}
+	r.progressVersion++
+	r.lastProgressUpdate = time.Now()
+	r.progressDirty = false
 	return nil
 }
 
-func taskUpdateChunk(update bot.TaskProgress) (streamPayloadChunk, error) {
-	if update.ID == "" || update.Title == "" {
-		return streamPayloadChunk{}, errors.New("task update requires an ID and title")
-	}
-	switch update.Status {
-	case bot.TaskInProgress, bot.TaskComplete, bot.TaskError:
-	default:
-		return streamPayloadChunk{}, fmt.Errorf("unsupported task status %q", update.Status)
-	}
-	return streamPayloadChunk{Type: "task_update",
-		ID:      update.ID,
-		Title:   update.Title,
-		Status:  string(update.Status),
-		Details: update.Details}, nil
-}
-
-func taskUpdateTextBytes(chunks []streamPayloadChunk) int {
-	total := 0
-	for _, chunk := range chunks {
-		total = total + len(chunk.ID) + len(chunk.Title) + len(chunk.Status) + len(chunk.Details)
-	}
-	return total
-}
-
-// Progress names the message this renderer is writing into, so the core can
-// record which reply a restart interrupted (DESIGN.md §7).
+// Progress names the last reply message this turn wrote, so the core can clear
+// a restart handle after a segment is finalized and after the turn ends.
 func (r *renderer) Progress() string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -1109,6 +937,13 @@ func (r *renderer) Delta(ctx context.Context, text string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	if !r.segmentOpen {
+		// The core calls Start before text. Without it (Start failed), retain
+		// the text for EndSegment, Finish or Fail instead of opening a message
+		// the core did not ask for.
+		r.text.WriteString(text)
+		return nil
+	}
 	// The new text belongs to the next segment when the stream is due to
 	// rotate; rotating first keeps the old segment's text out of the new
 	// message (the final answer is patched into the newest message).
@@ -1119,12 +954,9 @@ func (r *renderer) Delta(ctx context.Context, text string) error {
 		}
 	}
 	r.text.WriteString(text)
-	if r.progressReport {
-		return nil // The report stays stable; the authoritative answer is posted separately.
-	}
 	if r.ts == "" {
 		// Start may fail before a message handle exists. Retain the partial
-		// answer for Finish or Fail without attempting to patch an empty ts.
+		// answer for EndSegment, Finish or Fail without patching an empty ts.
 		return nil
 	}
 	switch r.streamState {
@@ -1183,34 +1015,71 @@ func (r *renderer) Delta(ctx context.Context, text string) error {
 	return r.patch(ctx)
 }
 
-// Finish presents the authoritative answer. In timeline mode the streamed
-// message is corrected when necessary; after promotion to a report, the answer
-// is posted separately so the task/plan remains visible.
+// EndSegment finalizes the current visible assistant message. The next Delta
+// starts a new Slack message, so narration before a tool call does not merge
+// with the answer that follows it.
+func (r *renderer) EndSegment(ctx context.Context) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.segmentOpen {
+		return nil
+	}
+	var result error
+	posted := false
+	if r.streamMayBeActive() {
+		if err := r.stopStream(ctx); err != nil {
+			result = fmt.Errorf("stop the finished reply segment: %w", err)
+		}
+	}
+	if r.ts == "" {
+		if strings.TrimSpace(r.text.String()) != "" {
+			ts, err := r.api.PostMarkdownMessage(ctx, r.channel, r.threadTS, truncate(r.text.String(), maxMessage))
+			if err != nil {
+				result = errors.Join(result, fmt.Errorf("post the finished reply segment: %w", err))
+			} else {
+				r.ts = ts
+				posted = true
+			}
+		}
+	} else if r.streamTextIncomplete {
+		if err := r.patch(ctx); err != nil {
+			result = errors.Join(result, fmt.Errorf("repair the finished reply segment: %w", err))
+		}
+	}
+	if result == nil && !posted && r.ts != "" && r.streamState == streamNone {
+		// Patched (non-streaming) reply: make sure the final delta reached the
+		// message even if the last periodic patch failed.
+		if err := r.patch(ctx); err != nil {
+			result = fmt.Errorf("apply the finished reply segment: %w", err)
+		}
+	}
+	r.endedText = r.text.String()
+	r.segmentOpen = false
+	r.text.Reset()
+	if r.log != nil {
+		r.log.Debug("finished Slack reply segment", "message_ts", r.ts, "error", result)
+	}
+	return result
+}
+
+// Finish presents the authoritative answer in the last segment. Narration
+// segments are already their own messages and are never folded into it.
 func (r *renderer) Finish(ctx context.Context, final string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	streamed := r.text.String()
+	if r.progressTS != "" {
+		if err := r.updateProgressLocked(ctx, true); err != nil && r.log != nil {
+			r.log.Warn("cannot finalize the Slack progress report",
+				"message_ts", r.progressTS, "error", err)
+		}
+	}
 	if final == "" {
-		final = streamed
+		final = r.text.String()
 	}
-	if r.progressReport {
-		if err := r.updateProgressReportLocked(ctx, true); err != nil && r.log != nil {
-			r.log.Warn("cannot finalize Slack progress report", "message_ts", r.ts, "error", err)
-		}
-		if final == "" {
-			return nil
-		}
-		_, err := r.api.PostMarkdownMessage(ctx, r.channel, r.threadTS, truncate(final, maxMessage))
-		if err != nil {
-			return fmt.Errorf("post the final answer after progress report: %w", err)
-		}
-		r.text.Reset()
-		r.text.WriteString(final)
-		return nil
-	}
-	if r.ts == "" {
-		if final == "" {
+	if !r.segmentOpen {
+		if final == "" || final == r.endedText {
+			r.text.Reset()
 			return nil
 		}
 		ts, err := r.api.PostMarkdownMessage(ctx, r.channel, r.threadTS, truncate(final, maxMessage))
@@ -1222,6 +1091,7 @@ func (r *renderer) Finish(ctx context.Context, final string) error {
 		r.text.WriteString(final)
 		return nil
 	}
+	streamed := r.text.String()
 	if r.log != nil {
 		r.log.Debug("finishing Slack reply",
 			"message_ts", r.ts,
@@ -1233,12 +1103,28 @@ func (r *renderer) Finish(ctx context.Context, final string) error {
 			"stream_text_chars", utf8.RuneCountInString(streamed),
 			"stream_text_incomplete", r.streamTextIncomplete)
 	}
+	if r.ts == "" {
+		if final == "" {
+			r.segmentOpen = false
+			return nil
+		}
+		ts, err := r.api.PostMarkdownMessage(ctx, r.channel, r.threadTS, truncate(final, maxMessage))
+		if err != nil {
+			return fmt.Errorf("post the final answer: %w", err)
+		}
+		r.ts = ts
+		r.text.Reset()
+		r.text.WriteString(final)
+		r.segmentOpen = false
+		return nil
+	}
 	if r.streamMayBeActive() {
 		if err := r.stopStream(ctx); err != nil {
 			return fmt.Errorf("stop the stream before finishing the reply: %w", err)
 		}
 	}
 	if r.streamState == streamClosed && final == streamed && !r.streamTextIncomplete {
+		r.segmentOpen = false
 		return nil
 	}
 	r.text.Reset()
@@ -1256,6 +1142,7 @@ func (r *renderer) Finish(ctx context.Context, final string) error {
 						"patch_text_bytes", len(patchText),
 						"error", err)
 				}
+				r.segmentOpen = false
 				return nil
 			} else {
 				err = errors.Join(err, fmt.Errorf("update size-limit notice: %w", noticeErr))
@@ -1279,49 +1166,54 @@ func (r *renderer) Finish(ctx context.Context, final string) error {
 			"patch_text_bytes", len(patchText),
 			"final_text_truncated", len(final) > maxMessage)
 	}
+	r.segmentOpen = false
 	return nil
 }
 
-// Fail reports a failed turn. Timeline mode keeps partial text in the same
-// message; report mode preserves the task report and posts the failure separately.
+// Fail reports a failed turn in the current segment, or in a new message when
+// the last narration segment has already been finalized. Earlier narration is
+// never repeated in the failure.
 func (r *renderer) Fail(ctx context.Context, cause error) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	if r.progressTS != "" {
+		if err := r.updateProgressLocked(ctx, true); err != nil && r.log != nil {
+			r.log.Warn("cannot finalize the Slack progress report after failure",
+				"message_ts", r.progressTS, "error", err)
+		}
+	}
 	text := failureText(r.text.String(), cause)
 	if r.log != nil {
 		r.log.Debug("reporting Slack reply failure",
 			"message_ts", r.ts,
 			"stream_state", streamStateName(r.streamState),
-			"has_partial_text", r.text.Len() > 0)
+			"has_segment_text", r.text.Len() > 0,
+			"segment_open", r.segmentOpen)
 	}
-	if r.progressReport {
-		if err := r.updateProgressReportLocked(ctx, true); err != nil && r.log != nil {
-			r.log.Warn("cannot finalize Slack progress report after failure", "message_ts", r.ts, "error", err)
-		}
-		_, err := r.api.PostMarkdownMessage(ctx, r.channel, r.threadTS, truncate(text, maxMessage))
-		if err != nil {
-			return fmt.Errorf("post failure after progress report: %w", err)
+	if r.segmentOpen {
+		if r.streamMayBeActive() {
+			if err := r.stopStream(ctx); err != nil {
+				return fmt.Errorf("stop the stream before reporting the failure: %w", err)
+			}
 		}
 		r.text.Reset()
 		r.text.WriteString(text)
+		if r.ts != "" {
+			if err := r.patch(ctx); err == nil || !IsCode(err, "message_not_found") {
+				r.segmentOpen = false
+				return err
+			}
+		}
+		ts, err := r.api.PostMarkdownMessage(ctx, r.channel, r.threadTS, truncate(text, maxMessage))
+		if err != nil {
+			return fmt.Errorf("post failure message: %w", err)
+		}
+		r.ts = ts
+		r.segmentOpen = false
 		return nil
 	}
-
-	if r.streamMayBeActive() {
-		if err := r.stopStream(ctx); err != nil {
-			return fmt.Errorf("stop the stream before reporting the failure: %w", err)
-		}
-	}
-	r.text.Reset()
-	r.text.WriteString(text)
-	if r.ts != "" {
-		if err := r.patch(ctx); err == nil || !IsCode(err, "message_not_found") {
-			return err
-		}
-	}
-
-	ts, err := r.api.PostMarkdownMessage(ctx, r.channel, r.threadTS, truncate(r.text.String(), maxMessage))
+	ts, err := r.api.PostMarkdownMessage(ctx, r.channel, r.threadTS, truncate(text, maxMessage))
 	if err != nil {
 		return fmt.Errorf("post failure message: %w", err)
 	}

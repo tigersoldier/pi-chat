@@ -2338,14 +2338,109 @@ func TestTurnStateSeparatesAssistantMessages(t *testing.T) {
 
 	st.feed(gwclient.Event{Type: "message_start"}, log)
 	st.feed(textDelta(t, "Second"), log)
-	if got := st.takePending(); got != "\n\nSecond" {
-		t.Fatalf("next message delta = %q, want a paragraph break before it", got)
+	if got := st.takePending(); got != "Second" {
+		t.Fatalf("next message delta = %q, want the second message without a separator", got)
 	}
 	if got := st.text(); got != "First response.\n\nSecond" {
-		t.Fatalf("full text = %q, want both messages separated by a paragraph", got)
+		t.Fatalf("full text = %q, want both messages in the diagnostic stream", got)
 	}
-	if got := st.authoritativeText("Final second response."); got != "First response.\n\nFinal second response." {
-		t.Fatalf("authoritative text = %q, want prior message and corrected final response", got)
+	if got := st.authoritativeText("Final second response."); got != "Final second response." {
+		t.Fatalf("authoritative text = %q, want only the last message", got)
+	}
+	if got := st.authoritativeText(""); got != "Second" {
+		t.Fatalf("fallback authoritative text = %q, want the last streamed message", got)
+	}
+}
+
+func TestMultipleNarrationMessagesStaySeparateFromTheAnswer(t *testing.T) {
+	st := newTurnState()
+	log := discardLogger()
+
+	for _, text := range []string{"First narration.", "Second narration."} {
+		st.feed(gwclient.Event{Type: "message_start"}, log)
+		st.feed(textDelta(t, text), log)
+		st.feed(assistantMessageEnd(t, "toolUse", ""), log)
+	}
+	st.feed(gwclient.Event{Type: "message_start"}, log)
+	st.feed(textDelta(t, "The answer."), log)
+
+	batch := st.takeRenderBatch()
+	if len(batch.segments) != 3 {
+		t.Fatalf("render segments = %+v, want two narrations and the answer", batch.segments)
+	}
+	if batch.segments[0].text != "First narration." || !batch.segments[0].end ||
+		batch.segments[1].text != "Second narration." || !batch.segments[1].end ||
+		batch.segments[2].text != "The answer." || batch.segments[2].end {
+		t.Fatalf("render segments = %+v, want narration boundaries before the final answer", batch.segments)
+	}
+	if got := st.authoritativeText("The answer."); got != "The answer." {
+		t.Fatalf("authoritative text = %q, want only the final answer", got)
+	}
+}
+
+func TestMarkerOnlyMessageDoesNotCreateASegment(t *testing.T) {
+	st := newTurnState()
+	log := discardLogger()
+
+	st.feed(gwclient.Event{Type: "message_start"}, log)
+	st.feed(textDelta(t, "Narration."), log)
+	st.feed(assistantMessageEnd(t, "toolUse", ""), log)
+	st.feed(gwclient.Event{Type: "message_start"}, log)
+	st.feed(textDelta(t, "[[slack-progress: Checking the logs]]"), log)
+	st.feed(assistantMessageEnd(t, "toolUse", ""), log)
+	st.feed(gwclient.Event{Type: "message_start"}, log)
+	st.feed(textDelta(t, "Answer."), log)
+
+	batch := st.takeRenderBatch()
+	if len(batch.segments) != 2 {
+		t.Fatalf("render segments = %+v, want the narration and the answer only", batch.segments)
+	}
+	if batch.segments[0].text != "Narration." || !batch.segments[0].end ||
+		batch.segments[1].text != "Answer." || batch.segments[1].end {
+		t.Fatalf("render segments = %+v, want no empty marker-only segment", batch.segments)
+	}
+	if len(st.pendingProgress) != 1 || st.pendingProgress[0] != "Checking the logs" {
+		t.Fatalf("queued titles = %v, want the marker-only message's title", st.pendingProgress)
+	}
+}
+
+func TestLastMessageTextDoesNotFallBackPastATextlessFinalMessage(t *testing.T) {
+	st := newTurnState()
+	log := discardLogger()
+
+	st.feed(gwclient.Event{Type: "message_start"}, log)
+	st.feed(textDelta(t, "Narration."), log)
+	st.feed(assistantMessageEnd(t, "toolUse", ""), log)
+	st.feed(gwclient.Event{Type: "message_start"}, log)
+	st.feed(assistantMessageEnd(t, "stop", ""), log)
+
+	if got := st.lastMessageText(); got != "" {
+		t.Fatalf("last message text = %q, want empty for a textless final message", got)
+	}
+	if got := st.authoritativeText(""); got != "" {
+		t.Fatalf("authoritative text = %q, want empty rather than earlier narration", got)
+	}
+}
+
+func TestRenderBatchSeparatesToolCallMessages(t *testing.T) {
+	st := newTurnState()
+	log := discardLogger()
+
+	st.feed(gwclient.Event{Type: "message_start"}, log)
+	st.feed(textDelta(t, "Looking at the logs."), log)
+	st.feed(assistantMessageEnd(t, "toolUse", ""), log)
+	st.feed(gwclient.Event{Type: "message_start"}, log)
+	st.feed(textDelta(t, "Done."), log)
+
+	batch := st.takeRenderBatch()
+	if len(batch.segments) != 2 {
+		t.Fatalf("render segments = %+v, want the tool-call message and the answer", batch.segments)
+	}
+	if first := batch.segments[0]; first.text != "Looking at the logs." || !first.end {
+		t.Fatalf("first segment = %+v, want the narration finalized before the tool", first)
+	}
+	if second := batch.segments[1]; second.text != "Done." || second.end {
+		t.Fatalf("second segment = %+v, want the answer left open", second)
 	}
 }
 
@@ -2598,6 +2693,7 @@ type recordingRenderer struct {
 	starts             int
 	startErr           error
 	deltas             []string
+	segmentEnds        int
 	tasks              []TaskProgress
 	finals             []string
 	failure            string
@@ -2632,6 +2728,13 @@ func (r *recordingRenderer) Delta(_ context.Context, text string) error {
 		default:
 		}
 	}
+	return nil
+}
+
+func (r *recordingRenderer) EndSegment(context.Context) error {
+	r.mu.Lock()
+	r.segmentEnds++
+	r.mu.Unlock()
 	return nil
 }
 
@@ -2819,6 +2922,41 @@ func (r *tickingRenderer) Tick(ctx context.Context) error {
 	default:
 	}
 	return nil
+}
+
+func TestFlushStartsAndEndsEachAssistantMessage(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Render.FlushMS = 5
+	b := &Bot{cfg: cfg, log: discardLogger()}
+	th := &thread{key: "test", b: b, log: b.log}
+	r := &recordingRenderer{}
+	turn := newTurnState()
+	log := discardLogger()
+
+	turn.feed(gwclient.Event{Type: "message_start"}, log)
+	turn.feed(textDelta(t, "first"), log)
+	turn.feed(assistantMessageEnd(t, "toolUse", ""), log)
+	turn.feed(gwclient.Event{Type: "message_start"}, log)
+	turn.feed(textDelta(t, "second"), log)
+
+	stop := th.flush(context.Background(), turn, r)
+	defer stop()
+	waitFor(t, "both reply segments", func() bool {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return r.segmentEnds == 1 && r.starts >= 2 && len(r.deltas) >= 2
+	})
+
+	r.mu.Lock()
+	deltas := strings.Join(r.deltas, ",")
+	starts, ends := r.starts, r.segmentEnds
+	r.mu.Unlock()
+	if deltas != "first,second" {
+		t.Fatalf("rendered deltas = %q, want one delta per message", deltas)
+	}
+	if starts != 2 || ends != 1 {
+		t.Fatalf("starts=%d segmentEnds=%d, want two messages with the first finalized", starts, ends)
+	}
 }
 
 func TestFlushTicksRenderersThatAskForIt(t *testing.T) {

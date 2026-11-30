@@ -844,125 +844,6 @@ func TestTextDeltaRotatesWhenTheStreamIsDue(t *testing.T) {
 	}
 }
 
-func TestRotationCarriesTaskProgressIntoTheNewStream(t *testing.T) {
-	starts := 0
-	stub := &stubSlack{bodies: func(method string, _ map[string]any) string {
-		if method == "chat.startStream" {
-			starts++
-			return fmt.Sprintf(`{"ok":true,"ts":"1700000000.%06d"}`, starts)
-		}
-		return ""
-	}}
-	r := newTestRenderer(t, stub, "stream")
-	ctx := context.Background()
-
-	progress := bot.TaskProgress{ID: "turn-progress", Title: "Reading files", Status: bot.TaskInProgress}
-	if err := r.UpdateTasks(ctx, []bot.TaskProgress{progress}); err != nil {
-		t.Fatal(err)
-	}
-	progress.Status = bot.TaskComplete
-	progress.Details = "Completed actions:\n• Reading files"
-	if err := r.UpdateTasks(ctx, []bot.TaskProgress{progress}); err != nil {
-		t.Fatal(err)
-	}
-
-	r.streamStartedAt = time.Now().Add(-streamRotateAfter - time.Second)
-	if err := r.Tick(ctx); err != nil {
-		t.Fatal(err)
-	}
-
-	calls := stub.recorded()
-	if got := strings.Join(stub.methods(), ","); got != "chat.startStream,chat.appendStream,chat.stopStream,chat.startStream" {
-		t.Fatalf("calls = %v, want a rotation after the task update", got)
-	}
-	var chunks []streamPayloadChunk
-	jsonParam(t, calls[3].params, "chunks", &chunks)
-	if len(chunks) != 1 || chunks[0].Type != "task_update" || chunks[0].ID != progress.ID ||
-		chunks[0].Status != string(progress.Status) || chunks[0].Details != progress.Details {
-		t.Fatalf("new stream initial chunks = %+v, want the current task card", chunks)
-	}
-}
-
-func TestTaskUpdateRotatesWhenTheStreamIsDue(t *testing.T) {
-	starts := 0
-	stub := &stubSlack{bodies: func(method string, _ map[string]any) string {
-		if method == "chat.startStream" {
-			starts++
-			return fmt.Sprintf(`{"ok":true,"ts":"1700000000.%06d"}`, starts)
-		}
-		return ""
-	}}
-	r := newTestRenderer(t, stub, "stream")
-	ctx := context.Background()
-
-	progress := bot.TaskProgress{ID: "turn-progress", Title: "Reading files", Status: bot.TaskInProgress}
-	if err := r.UpdateTasks(ctx, []bot.TaskProgress{progress}); err != nil {
-		t.Fatal(err)
-	}
-	r.streamStartedAt = time.Now().Add(-streamRotateAfter - time.Second)
-	progress.Title = "Updating files"
-	if err := r.UpdateTasks(ctx, []bot.TaskProgress{progress}); err != nil {
-		t.Fatal(err)
-	}
-
-	calls := stub.recorded()
-	want := "chat.startStream,chat.appendStream,chat.stopStream,chat.startStream,chat.appendStream"
-	if got := strings.Join(stub.methods(), ","); got != want {
-		t.Fatalf("calls = %v, want %v", got, want)
-	}
-	var finished []streamPayloadChunk
-	jsonParam(t, calls[1].params, "chunks", &finished)
-	if len(finished) != 1 || finished[0].Status != string(bot.TaskComplete) || finished[0].Title != rotationContinuationTitle {
-		t.Fatalf("old card update = %+v, want it completed as continued", finished)
-	}
-	if got := calls[4].params["ts"]; got != "1700000000.000002" {
-		t.Fatalf("task update went to %v, want the rotated stream", got)
-	}
-	if got := calls[2].params["session_status"]; got != "processing" {
-		t.Fatalf("rotation stop session_status = %v, want processing", got)
-	}
-}
-
-func TestRotationCompletesTheOldTaskCard(t *testing.T) {
-	starts := 0
-	stub := &stubSlack{bodies: func(method string, _ map[string]any) string {
-		if method == "chat.startStream" {
-			starts++
-			return fmt.Sprintf(`{"ok":true,"ts":"1700000000.%06d"}`, starts)
-		}
-		return ""
-	}}
-	r := newTestRenderer(t, stub, "stream")
-	ctx := context.Background()
-
-	progress := bot.TaskProgress{ID: "turn-progress", Title: "Reading files", Status: bot.TaskInProgress}
-	if err := r.UpdateTasks(ctx, []bot.TaskProgress{progress}); err != nil {
-		t.Fatal(err)
-	}
-	r.streamStartedAt = time.Now().Add(-streamRotateAfter - time.Second)
-	if err := r.Tick(ctx); err != nil {
-		t.Fatal(err)
-	}
-
-	calls := stub.recorded()
-	want := "chat.startStream,chat.appendStream,chat.stopStream,chat.startStream"
-	if got := strings.Join(stub.methods(), ","); got != want {
-		t.Fatalf("calls = %v, want %v", got, want)
-	}
-	var finished []streamPayloadChunk
-	jsonParam(t, calls[1].params, "chunks", &finished)
-	if len(finished) != 1 || finished[0].Status != string(bot.TaskComplete) ||
-		finished[0].Title != rotationContinuationTitle || finished[0].Details != "" {
-		t.Fatalf("old card update = %+v, want a completed continuation card without details", finished)
-	}
-	var replayed []streamPayloadChunk
-	jsonParam(t, calls[3].params, "chunks", &replayed)
-	if len(replayed) != 1 || replayed[0].Status != string(bot.TaskInProgress) ||
-		replayed[0].Title != progress.Title {
-		t.Fatalf("replacement card = %+v, want the live in-progress card replayed", replayed)
-	}
-}
-
 func TestRotationAfterSlackExpiredTheStreamRestoresProcessing(t *testing.T) {
 	stub := &stubSlack{policy: func(method string, _ map[string]any) string {
 		if method == "chat.stopStream" {
@@ -1043,53 +924,337 @@ func TestRotationFallsBackToPatchingWhenANewStreamIsRefused(t *testing.T) {
 		}
 	}
 }
-func TestTaskUpdatesPromoteStreamToPlanAndKeepFinalAnswer(t *testing.T) {
+func uniqueMessageTS(stub *stubSlack) {
+	stub.bodies = func(method string, _ map[string]any) string {
+		if method != "chat.postMessage" && method != "chat.startStream" {
+			return ""
+		}
+		stub.mu.Lock()
+		count := 0
+		for _, call := range stub.calls {
+			if call.method == "chat.postMessage" || call.method == "chat.startStream" {
+				count++
+			}
+		}
+		stub.mu.Unlock()
+		return fmt.Sprintf(`{"ok":true,"ts":"1700000000.%06d"}`, count)
+	}
+}
+
+func TestEachVisibleMessageGetsItsOwnSlackMessage(t *testing.T) {
 	stub := &stubSlack{}
+	uniqueMessageTS(stub)
 	r := newTestRenderer(t, stub, "stream")
 	ctx := context.Background()
 
-	progress := bot.TaskProgress{ID: "tool-call-1", Title: "Running a command", Status: bot.TaskInProgress}
-	if err := r.UpdateTasks(ctx, []bot.TaskProgress{progress}); err != nil {
+	if err := r.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
+	if err := r.Delta(ctx, "first"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.EndSegment(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Delta(ctx, "second"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Finish(ctx, "second"); err != nil {
+		t.Fatal(err)
+	}
+
+	want := "chat.startStream,chat.appendStream,chat.stopStream,chat.startStream,chat.appendStream,chat.stopStream"
+	if got := strings.Join(stub.methods(), ","); got != want {
+		t.Fatalf("calls = %v, want %v", got, want)
+	}
+	calls := stub.recorded()
+	if calls[4].params["ts"] != "1700000000.000002" {
+		t.Fatalf("second message stream ts = %v, want a new message", calls[4].params["ts"])
+	}
+	if r.Progress() != "1700000000.000002" {
+		t.Fatalf("progress = %q, want the last reply message", r.Progress())
+	}
+}
+
+func TestNarrationAndAnswerStreamSeparatelyWithAPlan(t *testing.T) {
+	stub := &stubSlack{}
+	uniqueMessageTS(stub)
+	r := newTestRenderer(t, stub, "stream")
+	ctx := context.Background()
+	first := bot.TaskProgress{ID: "step-1", Title: "Read the configuration", Status: bot.TaskInProgress}
+	second := bot.TaskProgress{ID: "step-2", Title: "Run the checks", Status: bot.TaskInProgress}
+
+	if err := r.UpdateTasks(ctx, []bot.TaskProgress{first, second}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Delta(ctx, "Checking the configuration."); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.EndSegment(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Delta(ctx, "Everything passed."); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Finish(ctx, "Everything passed."); err != nil {
+		t.Fatal(err)
+	}
+
+	want := "chat.postMessage,chat.startStream,chat.appendStream,chat.stopStream,chat.startStream,chat.appendStream,chat.stopStream"
+	if got := strings.Join(stub.methods(), ","); got != want {
+		t.Fatalf("calls = %v, want a plan and two separate reply messages", got)
+	}
+	if r.progressTS != "1700000000.000001" {
+		t.Fatalf("plan handle = %q, want the first post", r.progressTS)
+	}
+	if r.Progress() != "1700000000.000003" {
+		t.Fatalf("answer handle = %q, want the second reply message", r.Progress())
+	}
+}
+
+func TestFinishPostsANewMessageAfterAFinalizedSegment(t *testing.T) {
+	stub := &stubSlack{}
+	uniqueMessageTS(stub)
+	r := newTestRenderer(t, stub, "stream")
+	ctx := context.Background()
+
+	if err := r.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Delta(ctx, "Narration."); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.EndSegment(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Finish(ctx, "The answer."); err != nil {
+		t.Fatal(err)
+	}
+
+	want := "chat.startStream,chat.appendStream,chat.stopStream,chat.postMessage"
+	if got := strings.Join(stub.methods(), ","); got != want {
+		t.Fatalf("calls = %v, want %v", got, want)
+	}
+	if got := stub.recorded()[3].params["markdown_text"]; got != "The answer." {
+		t.Fatalf("final message = %v, want the answer in its own message", got)
+	}
+	if r.Progress() != "1700000000.000002" {
+		t.Fatalf("progress = %q, want the final answer message", r.Progress())
+	}
+}
+
+func TestEndSegmentPostsTextWhenStartFailed(t *testing.T) {
+	stub := &stubSlack{failed: map[string]string{
+		"chat.startStream": "invalid_thread_ts",
+		"chat.postMessage": "invalid_blocks",
+	}}
+	r := newTestRenderer(t, stub, "stream")
+	ctx := context.Background()
+
+	if err := r.Start(ctx); err == nil {
+		t.Fatal("the failed start should be reported")
+	}
+	if err := r.Delta(ctx, "Narration."); err != nil {
+		t.Fatal(err)
+	}
+	delete(stub.failed, "chat.postMessage")
+	if err := r.EndSegment(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := stub.methods(); strings.Join(got, ",") != "chat.startStream,chat.startStream,chat.postMessage,chat.postMessage" {
+		t.Fatalf("calls = %v, want the retained narration posted when the segment ended", got)
+	}
+	if got := stub.recorded()[3].params["markdown_text"]; got != "Narration." {
+		t.Fatalf("posted narration = %v", got)
+	}
+}
+
+func TestFinishDoesNotRepostAFinalizedSegment(t *testing.T) {
+	stub := &stubSlack{}
+	uniqueMessageTS(stub)
+	r := newTestRenderer(t, stub, "stream")
+	ctx := context.Background()
+
+	if err := r.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Delta(ctx, "Narration."); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.EndSegment(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Finish(ctx, "Narration."); err != nil {
+		t.Fatal(err)
+	}
+	if got := stub.methods(); strings.Join(got, ",") != "chat.startStream,chat.appendStream,chat.stopStream" {
+		t.Fatalf("calls = %v, want the finalized narration left alone", got)
+	}
+}
+
+func TestTickDoesNotOpenAnEmptyStreamAfterASegmentEnds(t *testing.T) {
+	stub := &stubSlack{}
+	uniqueMessageTS(stub)
+	r := newTestRenderer(t, stub, "stream")
+	ctx := context.Background()
+
+	if err := r.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Delta(ctx, "Narration."); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.EndSegment(ctx); err != nil {
+		t.Fatal(err)
+	}
+	before := len(stub.methods())
+
+	r.mu.Lock()
+	r.streamStartedAt = time.Now().Add(-2 * streamRotateAfter)
+	r.mu.Unlock()
+	if err := r.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(stub.methods()); got != before {
+		t.Fatalf("Tick after a finalized segment made %d calls, want none: %v", got-before, stub.methods()[before:])
+	}
+}
+
+func TestPatchModeNarrationIsFinalizedBeforeTheNextMessage(t *testing.T) {
+	stub := &stubSlack{}
+	uniqueMessageTS(stub)
+	r := newTestRenderer(t, stub, "patch")
+	ctx := context.Background()
+
+	if err := r.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Delta(ctx, "Narration."); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.EndSegment(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := stub.methods(); strings.Join(got, ",") != "chat.postMessage,chat.update,chat.update" {
+		t.Fatalf("calls = %v, want the narration patched when it ended", got)
+	}
+	if got := stub.recorded()[2].params["markdown_text"]; got != "Narration." {
+		t.Fatalf("final narration patch = %v", got)
+	}
+}
+
+func TestFailAfterAFinalizedSegmentPostsOnlyTheFailure(t *testing.T) {
+	stub := &stubSlack{}
+	uniqueMessageTS(stub)
+	r := newTestRenderer(t, stub, "stream")
+	ctx := context.Background()
+
+	if err := r.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Delta(ctx, "Narration."); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.EndSegment(ctx); err != nil {
+		t.Fatal(err)
+	}
+	cause := errors.New("the provider stopped")
+	if err := r.Fail(ctx, cause); err != nil {
+		t.Fatal(err)
+	}
+
+	want := "chat.startStream,chat.appendStream,chat.stopStream,chat.postMessage"
+	if got := strings.Join(stub.methods(), ","); got != want {
+		t.Fatalf("calls = %v, want %v", got, want)
+	}
+	text := stub.recorded()[3].params["markdown_text"].(string)
+	if strings.Contains(text, "Narration.") {
+		t.Fatalf("failure repeated the finalized narration: %q", text)
+	}
+	if !strings.Contains(text, cause.Error()) {
+		t.Fatalf("failure text = %q, want the cause", text)
+	}
+}
+
+func TestTaskProgressUsesASeparateMessage(t *testing.T) {
+	stub := &stubSlack{}
+	uniqueMessageTS(stub)
+	r := newTestRenderer(t, stub, "stream")
+	ctx := context.Background()
+	summary := bot.TaskProgress{ID: botProgressSummaryID, Title: "Running a command", Status: bot.TaskInProgress}
+	step := bot.TaskProgress{ID: "step-1", Title: "Read the configuration", Status: bot.TaskInProgress}
+
+	if err := r.UpdateTasks(ctx, []bot.TaskProgress{summary, step}); err != nil {
+		t.Fatal(err)
+	}
+	if got := stub.methods(); strings.Join(got, ",") != "chat.postMessage" {
+		t.Fatalf("progress calls = %v, want only the separate task message", got)
+	}
+	if r.progressTS != "1700000000.000001" {
+		t.Fatalf("progress handle = %q, want the posted task message", r.progressTS)
+	}
+	var blocks []struct {
+		Type   string `json:"type"`
+		TaskID string `json:"task_id"`
+	}
+	jsonParam(t, stub.recorded()[0].params, "blocks", &blocks)
+	if len(blocks) != 1 || blocks[0].Type != "task_card" || blocks[0].TaskID != botProgressSummaryID {
+		t.Fatalf("single-task blocks = %+v, want a compact task card", blocks)
+	}
+
 	if err := r.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if err := r.Delta(ctx, "hello"); err != nil {
 		t.Fatal(err)
 	}
-	progress.Status = bot.TaskComplete
-	other := bot.TaskProgress{ID: "tool-call-2", Title: "Reading files", Status: bot.TaskInProgress}
-	if err := r.UpdateTasks(ctx, []bot.TaskProgress{progress, other}); err != nil {
-		t.Fatal(err)
-	}
 	if err := r.Finish(ctx, "hello"); err != nil {
 		t.Fatal(err)
 	}
 
+	want := "chat.postMessage,chat.startStream,chat.appendStream,chat.stopStream"
+	if got := strings.Join(stub.methods(), ","); got != want {
+		t.Fatalf("calls = %v, want the answer stream separate from the task card", got)
+	}
+	if r.Progress() != "1700000000.000002" {
+		t.Fatalf("reply handle = %q, want the stream message", r.Progress())
+	}
+	if r.progressTS != "1700000000.000001" {
+		t.Fatalf("progress handle changed to %q, want the task message untouched", r.progressTS)
+	}
+}
+
+func TestTwoStepsPostAPlanAndKeepTheReplySeparate(t *testing.T) {
+	stub := &stubSlack{}
+	uniqueMessageTS(stub)
+	r := newTestRenderer(t, stub, "stream")
+	ctx := context.Background()
+	summary := bot.TaskProgress{ID: botProgressSummaryID, Title: "Running a command", Status: bot.TaskInProgress}
+	first := bot.TaskProgress{ID: "step-1", Title: "Read the configuration", Status: bot.TaskComplete}
+	second := bot.TaskProgress{ID: "step-2", Title: "Run the checks", Status: bot.TaskInProgress}
+
+	if err := r.UpdateTasks(ctx, []bot.TaskProgress{summary, first}); err != nil {
+		t.Fatal(err)
+	}
+	r.mu.Lock()
+	r.lastProgressUpdate = time.Now().Add(-progressReportUpdateInterval)
+	r.mu.Unlock()
+	if err := r.UpdateTasks(ctx, []bot.TaskProgress{second}); err != nil {
+		t.Fatal(err)
+	}
+
 	calls := stub.recorded()
-	want := []string{"chat.startStream", "chat.appendStream", "chat.appendStream", "chat.stopStream", "chat.update", "agents.sessions.setStatus", "chat.postMessage"}
-	if got := stub.methods(); strings.Join(got, ",") != strings.Join(want, ",") {
-		t.Fatalf("calls = %v, want %v", got, want)
-	}
-	var initial, text, closed []streamPayloadChunk
-	jsonParam(t, calls[0].params, "chunks", &initial)
-	jsonParam(t, calls[1].params, "chunks", &text)
-	jsonParam(t, calls[2].params, "chunks", &closed)
-	if len(initial) != 1 || initial[0].Type != "task_update" || initial[0].ID != progress.ID || initial[0].Status != string(bot.TaskInProgress) {
-		t.Fatalf("initial task chunks = %+v", initial)
-	}
-	if len(text) != 1 || text[0].Type != "markdown_text" || text[0].Text != "hello" {
-		t.Fatalf("text chunks = %+v", text)
-	}
-	if len(closed) != 1 || closed[0].ID != progress.ID || closed[0].Status != string(bot.TaskComplete) || closed[0].Title != promotionContinuationTitle {
-		t.Fatalf("closed task chunks = %+v, want the old card completed before the stop", closed)
-	}
-	if got := calls[0].params["task_display_mode"]; got != "timeline" {
-		t.Fatalf("task_display_mode = %v, want timeline", got)
-	}
-	if calls[3].params["session_status"] != "processing" {
-		t.Fatalf("stopStream session_status = %v, want processing", calls[3].params["session_status"])
+	if len(calls) != 2 || calls[1].method != "chat.update" {
+		t.Fatalf("calls = %v, want the progress message updated to a plan", stub.methods())
 	}
 	var blocks []struct {
 		Type    string `json:"type"`
@@ -1101,15 +1266,29 @@ func TestTaskUpdatesPromoteStreamToPlanAndKeepFinalAnswer(t *testing.T) {
 			Status string `json:"status"`
 		} `json:"tasks"`
 	}
-	jsonParam(t, calls[4].params, "blocks", &blocks)
-	if len(blocks) != 1 || blocks[0].Type != "plan" || blocks[0].BlockID != "pi-progress-1" || blocks[0].Title != other.Title {
-		t.Fatalf("plan block = %+v, want the running step as the title", blocks)
+	jsonParam(t, calls[1].params, "blocks", &blocks)
+	if len(blocks) != 1 || blocks[0].Type != "plan" || blocks[0].BlockID != "pi-progress-2" || blocks[0].Title != second.Title {
+		t.Fatalf("plan block = %+v, want the running step as the plan title", blocks)
 	}
-	if len(blocks[0].Tasks) != 2 || blocks[0].Tasks[0].ID != progress.ID || blocks[0].Tasks[0].Status != string(bot.TaskComplete) || blocks[0].Tasks[1].ID != other.ID || blocks[0].Tasks[1].Status != string(bot.TaskInProgress) {
-		t.Fatalf("plan tasks = %+v", blocks[0].Tasks)
+	if len(blocks[0].Tasks) != 2 || blocks[0].Tasks[0].ID != first.ID || blocks[0].Tasks[1].ID != second.ID {
+		t.Fatalf("plan rows = %+v", blocks[0].Tasks)
 	}
-	if got := calls[6].params["markdown_text"]; got != "hello" {
-		t.Fatalf("final answer = %v, want separately posted markdown", got)
+
+	if err := r.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Delta(ctx, "hello"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Finish(ctx, "hello"); err != nil {
+		t.Fatal(err)
+	}
+	want := "chat.postMessage,chat.update,chat.startStream,chat.appendStream,chat.stopStream"
+	if got := strings.Join(stub.methods(), ","); got != want {
+		t.Fatalf("calls = %v, want the plan and the answer in separate messages", got)
+	}
+	if r.progressTS == r.Progress() {
+		t.Fatalf("plan and answer share message %q", r.progressTS)
 	}
 }
 
@@ -1129,7 +1308,6 @@ func TestProgressReportTitleTracksLatestRunningStep(t *testing.T) {
 		calls := stub.recorded()
 		var lastProgress map[string]any
 		for _, call := range calls {
-			// The first report is posted; later reports are updated in place.
 			if _, ok := call.params["blocks"]; ok {
 				lastProgress = call.params
 			}
@@ -1151,7 +1329,7 @@ func TestProgressReportTitleTracksLatestRunningStep(t *testing.T) {
 	// must keep showing the step that is actually active.
 	second.Status = bot.TaskComplete
 	r.mu.Lock()
-	r.lastProgressReportUpdate = time.Now().Add(-progressReportUpdateInterval)
+	r.lastProgressUpdate = time.Now().Add(-progressReportUpdateInterval)
 	r.mu.Unlock()
 	if err := r.UpdateTasks(ctx, []bot.TaskProgress{second}); err != nil {
 		t.Fatal(err)
@@ -1162,7 +1340,7 @@ func TestProgressReportTitleTracksLatestRunningStep(t *testing.T) {
 	// back to its generic title instead of naming a step that has finished.
 	first.Status = bot.TaskComplete
 	r.mu.Lock()
-	r.lastProgressReportUpdate = time.Now().Add(-progressReportUpdateInterval)
+	r.lastProgressUpdate = time.Now().Add(-progressReportUpdateInterval)
 	r.mu.Unlock()
 	if err := r.UpdateTasks(ctx, []bot.TaskProgress{first}); err != nil {
 		t.Fatal(err)
@@ -1183,62 +1361,68 @@ func TestProgressReportUpdatesAreCoalescedAndThrottled(t *testing.T) {
 	if err := r.UpdateTasks(ctx, []bot.TaskProgress{second}); err != nil {
 		t.Fatal(err)
 	}
-	if !r.progressReport {
-		t.Fatal("two distinct steps did not promote the stream to a report")
+	if !r.progressDirty {
+		t.Fatal("two distinct steps did not leave the progress message dirty")
+	}
+	if got := countMethod(stub.methods(), "chat.update"); got != 0 {
+		t.Fatalf("chat.update count before throttle expires = %d, want the change held", got)
 	}
 
 	first.Status = bot.TaskComplete
+	r.mu.Lock()
+	r.lastProgressUpdate = time.Now().Add(-progressReportUpdateInterval)
+	r.mu.Unlock()
 	if err := r.UpdateTasks(ctx, []bot.TaskProgress{first}); err != nil {
 		t.Fatal(err)
 	}
 	if got := countMethod(stub.methods(), "chat.update"); got != 1 {
-		t.Fatalf("chat.update count before throttle expires = %d, want only the promotion", got)
-	}
-
-	r.mu.Lock()
-	r.lastProgressReportUpdate = time.Now().Add(-progressReportUpdateInterval)
-	r.mu.Unlock()
-	second.Status = bot.TaskComplete
-	if err := r.UpdateTasks(ctx, []bot.TaskProgress{second}); err != nil {
-		t.Fatal(err)
-	}
-	if got := countMethod(stub.methods(), "chat.update"); got != 2 {
 		t.Fatalf("chat.update count after throttle expires = %d, want a coalesced update", got)
 	}
 
+	second.Status = bot.TaskComplete
+	r.mu.Lock()
+	r.lastProgressUpdate = time.Now().Add(-progressReportUpdateInterval)
+	r.mu.Unlock()
+	if err := r.UpdateTasks(ctx, []bot.TaskProgress{second}); err != nil {
+		t.Fatal(err)
+	}
 	calls := stub.recorded()
 	var firstBlocks, secondBlocks []struct {
 		BlockID string `json:"block_id"`
 	}
-	jsonParam(t, calls[3].params, "blocks", &firstBlocks)
-	jsonParam(t, calls[5].params, "blocks", &secondBlocks)
+	jsonParam(t, calls[1].params, "blocks", &firstBlocks)
+	jsonParam(t, calls[2].params, "blocks", &secondBlocks)
 	if len(firstBlocks) != 1 || len(secondBlocks) != 1 || firstBlocks[0].BlockID == secondBlocks[0].BlockID {
 		t.Fatalf("plan block IDs = %+v then %+v, want a fresh block_id each update", firstBlocks, secondBlocks)
 	}
 
-	first.Status = bot.TaskError
-	if err := r.UpdateTasks(ctx, []bot.TaskProgress{first}); err != nil {
+	summary := bot.TaskProgress{ID: botProgressSummaryID, Title: "Completed · 2 actions · 1m0s", Status: bot.TaskComplete}
+	r.mu.Lock()
+	r.lastProgressUpdate = time.Now().Add(-progressReportUpdateInterval + 20*time.Millisecond)
+	r.mu.Unlock()
+	if err := r.UpdateTasks(ctx, []bot.TaskProgress{summary}); err != nil {
 		t.Fatal(err)
 	}
-	r.mu.Lock()
-	r.lastProgressReportUpdate = time.Now().Add(-progressReportUpdateInterval + 20*time.Millisecond)
-	r.mu.Unlock()
 	if err := r.Finish(ctx, "done"); err != nil {
 		t.Fatal(err)
 	}
 	calls = stub.recorded()
 	if got := countMethod(stub.methods(), "chat.update"); got != 3 {
-		t.Fatalf("terminal chat.update count = %d, want forced final update", got)
+		t.Fatalf("terminal chat.update count = %d, want the forced final update", got)
 	}
 	var terminal []struct {
+		Title string `json:"title"`
 		Tasks []struct {
 			ID     string `json:"task_id"`
 			Status string `json:"status"`
 		} `json:"tasks"`
 	}
-	jsonParam(t, calls[6].params, "blocks", &terminal)
-	if len(terminal) != 1 || len(terminal[0].Tasks) != 2 || terminal[0].Tasks[0].Status != string(bot.TaskError) {
-		t.Fatalf("terminal plan = %+v, want the error status in the forced update", terminal)
+	jsonParam(t, calls[3].params, "blocks", &terminal)
+	if len(terminal) != 1 || terminal[0].Title != summary.Title || len(terminal[0].Tasks) != 2 {
+		t.Fatalf("terminal plan = %+v, want the completed summary as its title", terminal)
+	}
+	if calls[4].method != "chat.postMessage" {
+		t.Fatalf("final answer call = %v, want a separate message after the plan", calls[4])
 	}
 }
 
@@ -1254,30 +1438,22 @@ func TestTickFlushesAReportHeldByTheUpdateInterval(t *testing.T) {
 	if err := r.UpdateTasks(ctx, []bot.TaskProgress{second}); err != nil {
 		t.Fatal(err)
 	}
-	if got := countMethod(stub.methods(), "chat.update"); got != 1 {
-		t.Fatalf("chat.update count after promotion = %d, want 1", got)
-	}
-
-	first.Status = bot.TaskComplete
-	if err := r.UpdateTasks(ctx, []bot.TaskProgress{first}); err != nil {
-		t.Fatal(err)
-	}
-	if got := countMethod(stub.methods(), "chat.update"); got != 1 {
+	if got := countMethod(stub.methods(), "chat.update"); got != 0 {
 		t.Fatalf("chat.update count inside the interval = %d, want the change held", got)
 	}
 
 	r.mu.Lock()
-	r.lastProgressReportUpdate = time.Now().Add(-progressReportUpdateInterval)
+	r.lastProgressUpdate = time.Now().Add(-progressReportUpdateInterval)
 	r.mu.Unlock()
 	if err := r.Tick(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if got := countMethod(stub.methods(), "chat.update"); got != 2 {
+	if got := countMethod(stub.methods(), "chat.update"); got != 1 {
 		t.Fatalf("chat.update count after Tick = %d, want the held change flushed", got)
 	}
 }
 
-func TestPromotionClosesOpenCardsBeforeAFailedReportUpdate(t *testing.T) {
+func TestFailedProgressUpdateKeepsTheReportForRetry(t *testing.T) {
 	stub := &stubSlack{failed: map[string]string{"chat.update": "invalid_blocks"}}
 	r := newTestRenderer(t, stub, "stream")
 	ctx := context.Background()
@@ -1286,29 +1462,29 @@ func TestPromotionClosesOpenCardsBeforeAFailedReportUpdate(t *testing.T) {
 	if err := r.UpdateTasks(ctx, []bot.TaskProgress{first}); err != nil {
 		t.Fatal(err)
 	}
+	r.mu.Lock()
+	r.lastProgressUpdate = time.Now().Add(-progressReportUpdateInterval)
+	r.mu.Unlock()
 	if err := r.UpdateTasks(ctx, []bot.TaskProgress{second}); err == nil {
-		t.Fatal("want the failed report update to be reported")
+		t.Fatal("a refused report update should be reported")
+	}
+	if !r.progressDirty || r.progressTS == "" {
+		t.Fatalf("failed update lost the report: dirty=%v handle=%q", r.progressDirty, r.progressTS)
 	}
 
-	var closes []streamPayloadChunk
-	for _, call := range stub.recorded() {
-		if call.method != "chat.appendStream" {
-			continue
-		}
-		var chunks []streamPayloadChunk
-		jsonParam(t, call.params, "chunks", &chunks)
-		for _, chunk := range chunks {
-			if chunk.Status == string(bot.TaskComplete) && chunk.Title == promotionContinuationTitle {
-				closes = append(closes, chunk)
-			}
-		}
+	delete(stub.failed, "chat.update")
+	r.mu.Lock()
+	r.lastProgressUpdate = time.Now().Add(-progressReportUpdateInterval)
+	r.mu.Unlock()
+	if err := r.Tick(ctx); err != nil {
+		t.Fatal(err)
 	}
-	if len(closes) != 1 || closes[0].ID != first.ID {
-		t.Fatalf("closed cards before the failed update = %+v, want the open card completed", closes)
+	if r.progressDirty {
+		t.Fatal("retried report update stayed dirty")
 	}
 }
 
-func TestPromotedProgressReportIsNotRotated(t *testing.T) {
+func TestASeparateProgressReportIsNotRotated(t *testing.T) {
 	stub := &stubSlack{}
 	r := newTestRenderer(t, stub, "stream")
 	ctx := context.Background()
@@ -1316,9 +1492,6 @@ func TestPromotedProgressReportIsNotRotated(t *testing.T) {
 	second := bot.TaskProgress{ID: "step-2", Title: "Run the checks", Status: bot.TaskInProgress}
 	if err := r.UpdateTasks(ctx, []bot.TaskProgress{first, second}); err != nil {
 		t.Fatal(err)
-	}
-	if !r.progressReport {
-		t.Fatal("two distinct steps did not promote the report")
 	}
 	before := len(stub.methods())
 
@@ -1331,14 +1504,18 @@ func TestPromotedProgressReportIsNotRotated(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got := len(stub.methods()); got != before {
-		t.Fatalf("Tick after promotion made %d calls, want none: %v", got-before, stub.methods()[before:])
+		t.Fatalf("Tick after the report made %d calls, want none: %v", got-before, stub.methods()[before:])
 	}
 
+	// Text is a reply message, independent of the report.
+	if err := r.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
 	if err := r.Delta(ctx, "late text"); err != nil {
 		t.Fatal(err)
 	}
-	if got, want := stub.methods(), []string{"chat.postMessage", "agents.sessions.setStatus"}; strings.Join(got, ",") != strings.Join(want, ",") {
-		t.Fatalf("calls after late text = %v, want the report left alone", got)
+	if got := strings.Join(stub.methods(), ","); got != "chat.postMessage,chat.startStream,chat.appendStream" {
+		t.Fatalf("calls = %v, want the report and the reply separate", got)
 	}
 }
 
@@ -1350,37 +1527,40 @@ func TestMultiStepProgressPostsAPlanWhenStreamingIsDisabled(t *testing.T) {
 	if err := r.UpdateTasks(ctx, []bot.TaskProgress{summary}); err != nil {
 		t.Fatal(err)
 	}
-	if len(stub.methods()) != 0 {
-		t.Fatalf("single-step patch mode emitted progress calls: %v", stub.methods())
+	if got, want := stub.methods(), []string{"chat.postMessage"}; strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("single-step patch calls = %v, want a task card", got)
 	}
 	first := bot.TaskProgress{ID: "step-1", Title: "Read the configuration", Status: bot.TaskInProgress}
 	second := bot.TaskProgress{ID: "step-2", Title: "Run the checks", Status: bot.TaskInProgress}
+	r.mu.Lock()
+	r.lastProgressUpdate = time.Now().Add(-progressReportUpdateInterval)
+	r.mu.Unlock()
 	if err := r.UpdateTasks(ctx, []bot.TaskProgress{summary, first, second}); err != nil {
 		t.Fatal(err)
 	}
-	if got, want := stub.methods(), []string{"chat.postMessage", "agents.sessions.setStatus"}; strings.Join(got, ",") != strings.Join(want, ",") {
+	if got, want := stub.methods(), []string{"chat.postMessage", "chat.update"}; strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("plan-mode calls = %v, want %v", got, want)
 	}
-	if r.Progress() == "" || !r.progressReport {
+	if r.progressTS == "" {
 		t.Fatal("posted plan did not retain its message handle")
 	}
 	var blocks []struct {
 		Type string `json:"type"`
 	}
-	jsonParam(t, stub.recorded()[0].params, "blocks", &blocks)
+	jsonParam(t, stub.recorded()[1].params, "blocks", &blocks)
 	if len(blocks) != 1 || blocks[0].Type != "plan" {
 		t.Fatalf("posted blocks = %+v, want a plan", blocks)
 	}
 	if err := r.Finish(ctx, "answer"); err != nil {
 		t.Fatal(err)
 	}
-	if got, want := stub.methods(), []string{"chat.postMessage", "agents.sessions.setStatus", "chat.postMessage"}; strings.Join(got, ",") != strings.Join(want, ",") {
-		t.Fatalf("final patch-mode calls = %v, want report plus separate answer", got)
+	if got, want := stub.methods(), []string{"chat.postMessage", "chat.update", "chat.postMessage"}; strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("final patch-mode calls = %v, want plan plus answer", got)
 	}
 }
 
-func TestClosedSingleTaskStreamBecomesTaskCard(t *testing.T) {
-	stub := &stubSlack{failed: map[string]string{"chat.appendStream": "message_not_in_streaming_state"}}
+func TestSingleTaskProgressPostsATaskCard(t *testing.T) {
+	stub := &stubSlack{}
 	r := newTestRenderer(t, stub, "stream")
 	ctx := context.Background()
 	summary := bot.TaskProgress{ID: botProgressSummaryID, Title: "Running a command", Status: bot.TaskInProgress}
@@ -1389,15 +1569,14 @@ func TestClosedSingleTaskStreamBecomesTaskCard(t *testing.T) {
 	}
 	summary.Status = bot.TaskComplete
 	summary.Title = "Completed · 1 action · 11m0s"
+	r.mu.Lock()
+	r.lastProgressUpdate = time.Now().Add(-progressReportUpdateInterval)
+	r.mu.Unlock()
 	if err := r.UpdateTasks(ctx, []bot.TaskProgress{summary}); err != nil {
 		t.Fatal(err)
 	}
-	if !r.progressReport {
-		t.Fatal("a Slack-closed task stream was not promoted to a task card")
-	}
-	calls := stub.recorded()
-	if got, want := stub.methods(), []string{"chat.startStream", "chat.appendStream", "chat.update", "agents.sessions.setStatus"}; strings.Join(got, ",") != strings.Join(want, ",") {
-		t.Fatalf("closed single-task calls = %v, want %v", got, want)
+	if got, want := stub.methods(), []string{"chat.postMessage", "chat.update"}; strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("single-task calls = %v, want %v", got, want)
 	}
 	var blocks []struct {
 		Type   string `json:"type"`
@@ -1405,7 +1584,7 @@ func TestClosedSingleTaskStreamBecomesTaskCard(t *testing.T) {
 		Title  string `json:"title"`
 		Status string `json:"status"`
 	}
-	jsonParam(t, calls[2].params, "blocks", &blocks)
+	jsonParam(t, stub.recorded()[1].params, "blocks", &blocks)
 	if len(blocks) != 1 || blocks[0].Type != "task_card" || blocks[0].TaskID != botProgressSummaryID || blocks[0].Status != string(bot.TaskComplete) {
 		t.Fatalf("single task card = %+v", blocks)
 	}
@@ -1470,30 +1649,49 @@ func countMethod(methods []string, want string) int {
 	return count
 }
 
-func TestTaskAppendFailureFallsBackToMessageUpdates(t *testing.T) {
-	stub := &stubSlack{policy: func(method string, params map[string]any) string {
-		if method != "chat.appendStream" {
-			return ""
-		}
-		var chunks []streamPayloadChunk
-		raw, ok := params["chunks"].(string)
-		if !ok || json.Unmarshal([]byte(raw), &chunks) != nil {
-			return "invalid_chunks"
-		}
-		if len(chunks) > 0 && chunks[0].Type == "task_update" {
-			return "invalid_chunks"
-		}
-		return ""
-	}}
+func TestTaskPostFailureRetriesOnTick(t *testing.T) {
+	stub := &stubSlack{failed: map[string]string{"chat.postMessage": "invalid_blocks"}}
 	r := newTestRenderer(t, stub, "stream")
 	ctx := context.Background()
 	progress := bot.TaskProgress{ID: "tool-call-1", Title: "Reading files", Status: bot.TaskInProgress}
-	if err := r.UpdateTasks(ctx, []bot.TaskProgress{progress}); err != nil {
+	if err := r.UpdateTasks(ctx, []bot.TaskProgress{progress}); err == nil {
+		t.Fatal("a refused task post should be reported")
+	}
+	if r.progressTS != "" || !r.progressDirty {
+		t.Fatalf("failed post lost the report: dirty=%v handle=%q", r.progressDirty, r.progressTS)
+	}
+
+	delete(stub.failed, "chat.postMessage")
+	if err := r.Tick(ctx); err != nil {
 		t.Fatal(err)
 	}
-	progress.Status = bot.TaskComplete
-	if err := r.UpdateTasks(ctx, []bot.TaskProgress{progress}); err == nil {
-		t.Fatal("a refused task append should be reported")
+	if r.progressTS == "" || r.progressDirty {
+		t.Fatalf("retried task post stayed incomplete: dirty=%v handle=%q", r.progressDirty, r.progressTS)
+	}
+	if got := countMethod(stub.methods(), "chat.postMessage"); got != 2 {
+		t.Fatalf("chat.postMessage count = %d, want the failed attempt and the retry", got)
+	}
+}
+
+func TestTaskUpdateFailureKeepsTheReplyIndependent(t *testing.T) {
+	stub := &stubSlack{failed: map[string]string{"chat.update": "invalid_blocks"}}
+	r := newTestRenderer(t, stub, "stream")
+	ctx := context.Background()
+	first := bot.TaskProgress{ID: "step-1", Title: "Read the configuration", Status: bot.TaskInProgress}
+	second := bot.TaskProgress{ID: "step-2", Title: "Run the checks", Status: bot.TaskInProgress}
+	if err := r.UpdateTasks(ctx, []bot.TaskProgress{first}); err != nil {
+		t.Fatal(err)
+	}
+	r.mu.Lock()
+	r.lastProgressUpdate = time.Now().Add(-progressReportUpdateInterval)
+	r.mu.Unlock()
+	if err := r.UpdateTasks(ctx, []bot.TaskProgress{second}); err == nil {
+		t.Fatal("a refused task update should be reported to the best-effort caller")
+	}
+
+	delete(stub.failed, "chat.update")
+	if err := r.Start(ctx); err != nil {
+		t.Fatal(err)
 	}
 	if err := r.Delta(ctx, "answer"); err != nil {
 		t.Fatal(err)
@@ -1501,33 +1699,15 @@ func TestTaskAppendFailureFallsBackToMessageUpdates(t *testing.T) {
 	if err := r.Finish(ctx, "answer"); err != nil {
 		t.Fatal(err)
 	}
-
-	want := []string{"chat.startStream", "chat.appendStream", "chat.stopStream", "chat.update"}
+	if r.Progress() == "" {
+		t.Fatal("the reply lost its handle after a progress failure")
+	}
+	if r.progressTS == "" || r.progressDirty {
+		t.Fatalf("the plan was not repaired: dirty=%v handle=%q", r.progressDirty, r.progressTS)
+	}
+	want := []string{"chat.postMessage", "chat.update", "chat.startStream", "chat.appendStream", "chat.update", "chat.stopStream"}
 	if got := stub.methods(); strings.Join(got, ",") != strings.Join(want, ",") {
-		t.Fatalf("calls = %v, want stream closure before message-update fallback", got)
-	}
-}
-
-func TestTaskStreamFailureDefersFallbackUntilText(t *testing.T) {
-	stub := &stubSlack{failed: map[string]string{"chat.startStream": "invalid_thread_ts"}}
-	r := newTestRenderer(t, stub, "stream")
-	ctx := context.Background()
-	progress := bot.TaskProgress{ID: "tool-call-1", Title: "Reading files", Status: bot.TaskInProgress}
-
-	if err := r.UpdateTasks(ctx, []bot.TaskProgress{progress}); err == nil {
-		t.Fatal("a refused task stream should be reported to the best-effort caller")
-	}
-	if got := stub.methods(); strings.Join(got, ",") != "chat.startStream,chat.startStream" {
-		t.Fatalf("task update created a fallback reply before text: calls = %v", got)
-	}
-	if err := r.Start(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if err := r.Delta(ctx, "answer"); err != nil {
-		t.Fatal(err)
-	}
-	if got := stub.methods(); strings.Join(got, ",") != "chat.startStream,chat.startStream,chat.postMessage,chat.update" {
-		t.Fatalf("fallback calls = %v", got)
+		t.Fatalf("calls = %v, want %v", got, want)
 	}
 }
 

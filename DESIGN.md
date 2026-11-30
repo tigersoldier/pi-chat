@@ -570,55 +570,59 @@ already warm: a help request must not dial, create or wake a session to answer i
 ## 6. Rendering
 
 **Native Slack streaming is the primary path**; a patched placeholder is the documented
-fallback. Lifecycle status can show `processing` while the agent works. A reply stream
-starts on the first visible text or first tool task update: tool-call arguments and private
-reasoning do not become response text, while a task card is meaningful progress rather
-than an empty reply. A turn with no streamed deltas posts its final answer directly when
-it is ready.
+fallback. Lifecycle status can show `processing` while the agent works.
 
-- `chat.startStream` uses timeline task display; `chat.appendStream` sends `chunks`:
+**A turn renders one Slack message per visible assistant message.** A message that ends in
+a tool call is finalized at its boundary, and later text starts a new message. Narration
+before a tool call therefore never merges into the answer. A message made only of progress
+markers has no visible text and creates no Slack message. A turn with no streamed text
+posts its final answer directly when it is ready.
+
+**Tool progress is its own message.** The first observed task posts a Block Kit task card;
+a second distinct step updates that message into a plan. The progress message is never a
+reply segment, so a task card or plan stays in the thread after the answer arrives and
+cannot absorb, replace, or hide assistant text.
+
+- `chat.startStream` and `chat.appendStream` send `chunks`:
   - `markdown_text` chunks for assistant text; final-only `chat.postMessage` replies and
     repair `chat.update` calls use their `markdown_text` field too, so every path preserves
-    the same standard-Markdown syntax instead of switching to `mrkdwn`,
-  - `task_update` chunks represent the reply's progress. A single tool keeps one rolling
-    summary card: it starts as `in_progress` on the first tool call, updates its title as
-    later tools start, and becomes `complete` when the agent settles (or `error` if the turn
-    is aborted or exits abnormally). Once a second distinct tool title is observed, the same
-    reply is promoted to a plan report with one row per distinct safe title (at most 40 rows
-    plus one aggregate row), each row carrying only a safe title and status. The collapsed
-    plan's title is the title of the latest row still `in_progress`; when every row is
-    terminal but the agent is still working, it falls back to `Work in progress`. A title that
-    repeats reuses its row and appends the count (`Running a command (×12)`), so a long loop
-    of one tool stays one row; the same title with a different explicit timeout is a
-    separate row because the timeout is part of the title. A turn with only one distinct
-    title keeps the compact rolling card and is never promoted. The summary keeps reporting
-    the number of returned tool calls and elapsed time from the first observed agent/turn
-    start (falling back to the first tool start); errored calls count as executed actions.
-    The expandable `details` of the summary lists up to six unique safe action titles (at
-    most 600 characters) and is sent once, when the task completes. A repeated title
-    reuses its row ID; a distinct title gets the next ID. A tool call with an explicit
-    timeout carries it in the title (`Running a command (timeout 30m)`). Progress markers
-    at the start of an assistant message, or a marker block on its own line(s) at the end
-    of one, supply FIFO custom titles for upcoming tool starts (max 80 characters each,
-    with at most 64 titles buffered); at most six safe titles are retained for details.
-    Overflow or an absent/invalid marker falls back to a generic tool-name title;
-    repeated fallback titles collapse like any other title, and the first missing marker
-    in a turn is logged at debug so a non-compliant model is visible without warning
-    spam. Leading markers are consumed even when prose follows, so
-    `[[slack-progress: ...]] I am checking...` supplies the title and shows only the
-    prose. A trailing marker block is consumed together with the blank lines that separate
-    it from the prose, and is held back from the stream until the message ends so it never
-    appears in Slack; a marker between sentences, or one inside a fenced code block, stays
-    literal. A message made only of markers contributes no reply text. Oversized or
-    credential-like marker content never becomes a title; a consumed marker is removed with
-    the marker text. Thinking, raw arguments, and output are not sent to Slack.
+    the same standard-Markdown syntax instead of switching to `mrkdwn`.
+  - The reply stream carries no task chunks. Progress is a separate `chat.postMessage`
+    with Block Kit blocks, updated in place.
+- **The progress message reflects observed tasks.** A single distinct safe title is a
+  compact task card; once a second distinct title is observed, the same message is updated
+  to a plan with one row per distinct safe title (at most 40 rows plus one aggregate row),
+  each row carrying only a safe title and status. The collapsed plan's title is the title
+  of the latest row still `in_progress`; when every row is terminal but the agent is still
+  working, it falls back to `Work in progress`. A title that repeats reuses its row and
+  appends the count (`Running a command (×12)`), so a long loop of one tool stays one row;
+  the same title with a different explicit timeout is a separate row because the timeout is
+  part of the title. A turn with only one distinct title keeps the compact task card.
+  The summary keeps reporting the number of returned tool calls and elapsed time from the
+  first observed agent/turn start (falling back to the first tool start); errored calls
+  count as executed actions. A repeated title reuses its row ID; a distinct title gets the
+  next ID. A tool call with an explicit timeout carries it in the title (`Running a command
+  (timeout 30m)`). Progress markers at the start of an assistant message, or a marker block
+  on its own line(s) at the end of one, supply FIFO custom titles for upcoming tool starts
+  (max 80 characters each, with at most 64 titles buffered).
+  Overflow or an absent/invalid marker falls back to a generic tool-name title;
+  repeated fallback titles collapse like any other title, and the first missing marker
+  in a turn is logged at debug so a non-compliant model is visible without warning
+  spam. Leading markers are consumed even when prose follows, so
+  `[[slack-progress: ...]] I am checking...` supplies the title and shows only the
+  prose. A trailing marker block is consumed together with the blank lines that separate
+  it from the prose, and is held back from the stream until the message ends so it never
+  appears in Slack; a marker between sentences, or one inside a fenced code block, stays
+  literal. A message made only of markers contributes no reply text. Oversized or
+  credential-like marker content never becomes a title; a consumed marker is removed with
+  the marker text. Thinking, raw arguments, and output are not sent to Slack.
 - **A premature stop after a progress marker continues the turn.** Some models emit a
   well-formed marker and then end the response without the tool call it announced. A clean
   settlement whose entire authoritative message is a progress marker is treated as that
   premature stop: the turn logs it, waits for the gateway's own settled frame, and sends a
   continuation prompt that explicitly waives the marker — telling the model not to emit one
-  and to invoke the tool directly — while keeping the reply stream and task card open. This
-  is deliberate: a bare continuation teaches the model that a marker is a complete answer.
+  and to invoke the tool directly — while keeping any open reply segment and the progress
+  message in place. This is deliberate: a bare continuation teaches the model that a marker is a complete answer.
   The consecutive budget allows three retries without tool work; executing a tool resets
   it, so isolated stops in a long multi-step turn do not accumulate. A separate overall
   budget allows at most 20 continuations per user turn. When either limit is exhausted the
@@ -631,20 +635,20 @@ it is ready.
   answer read. A crash, stop or restart is terminal locally: the gateway does not publish
   `gw_turn settled` for a crash, so the turn must not wait only on the gateway latch. A
   terminal failure uses `Renderer.Fail` (or a warning notice when no reply was started yet),
-  which keeps any partial answer and appends the warning, and closes the task card as
-  `error`; a successful final assistant message ignores earlier recovered-retry/extension
+  which keeps any partial answer in its segment and appends the warning, and finalizes the
+  progress message as `error`; a successful final assistant message ignores earlier recovered-retry/extension
   noise. The chat message receives a `PublicError` message while the internal cause stays in
   the log, including for observed turns. A synthetic observed turn with no text posts a
   warning only for an explicit terminal failure, not for a successful textless wake.
-- `chat.stopStream` finalizes the *same* message with any footer blocks.
+- `chat.stopStream` finalizes the current reply segment with any footer blocks; the
+  progress message is separate and remains in the thread.
 
 Constraints and behaviours:
 
-- The first visible text starts the reply immediately when no task arrived first; later
-  appends are coalesced on `flush_ms`, never per token (the daemon already coalesces at
-  50 ms / 8 KB).
-- Streaming uses chunk mode consistently: text and task updates are `chunks`, not a mix
-  of `markdown_text` and `chunks` request parameters.
+- The first visible text starts a reply message immediately; later appends to that message
+  are coalesced on `flush_ms`, never per token (the daemon already coalesces at 50 ms / 8 KB).
+- Streaming uses chunk mode consistently: reply text is `chunks`, not a mix of
+  `markdown_text` and `chunks` request parameters.
 - Streaming to a channel requires `recipient_user_id` + `recipient_team_id`; thread
   replies use `thread_ts`.
 - **Fallback:** on `channel_type_not_supported`, `access_denied` or similar, post a
@@ -660,30 +664,25 @@ Constraints and behaviours:
   on 2026-09-27:** a thread reply carrying both the recipient fields and `thread_ts`
   streams fine, so the documented requirement is about channel-level streams. The retry
   has never fired and stays as insurance.
-- **Text that has arrived is always rendered before the answer is finalised.** Streaming
-  is progress, not the record: `Finish` uses `GetLastAssistantText` to correct the last
-  streamed assistant message when it differs. If a turn emits multiple assistant messages
-  with visible text, keep them in order and separate them with a blank line (`\n\n`), rather
-  than dropping earlier responses. A later user turn gets its own reply message instead of
-  updating the previous turn's answer.
-- **A long turn rotates its stream before Slack closes it.** Slack finalizes a stream
-  10 minutes after `chat.startStream`; appends do not extend that lifetime. It then saves
-  the streamed content, marks unfinished tasks as `error`, moves the agent session to
-  `active`, and answers later `chat.appendStream`/`chat.stopStream` calls with
-  `message_not_in_streaming_state`. The adapter therefore checks the stream's age on the
-  core's render cadence (and again before every append). At nine minutes it stops the
-  current stream with `session_status: processing` — so the session stays busy instead of
-  falling to `active` — opens a new stream in the same thread, replays the current task
-  cards as its initial chunks, and keeps rendering text produced after the boundary.
-  Before the stop it marks any still-open card in the old segment `complete` as *Continued
-  in a new message*; Slack otherwise renders open tasks in a stopped stream as `error`.
-  That completion is visual only and is not written to the task cache, so the new stream
-  replays the live `in_progress` card. The previous message keeps the progress it streamed;
-  the newest one is what `Finish` corrects with the authoritative answer. If Slack had
-  already finalized the stream (the stop answers `message_not_in_streaming_state`), the
-  adapter restores `processing` after opening the replacement, so the loading indicator and
-  stop button come back. A refused replacement falls back to patching the finalized
-  message: progress updates stop, but the answer still lands.
+- **Each visible assistant message is its own Slack message.** The core reports the
+  boundary after a message that ends in a tool call; the renderer finalizes that message
+  and starts a new one for later text. Earlier narration is never folded into the answer.
+  `Finish` uses `GetLastAssistantText` to correct only the last segment when it differs;
+  a finalized segment that already carries the authoritative text is left alone. A later
+  user turn gets its own messages instead of updating the previous turn's answer.
+- **A long reply segment rotates its stream before Slack closes it.** Slack finalizes a
+  stream 10 minutes after `chat.startStream`; appends do not extend that lifetime. It then
+  saves the streamed content, moves the agent session to `active`, and answers later
+  `chat.appendStream`/`chat.stopStream` calls with `message_not_in_streaming_state`. The
+  adapter therefore checks the stream's age on the core's render cadence (and again before
+  every append) while a segment is open. At nine minutes it stops the current stream with
+  `session_status: processing` — so the session stays busy instead of falling to `active` —
+  and opens a new stream in the same thread. The previous message keeps what it streamed;
+  the newest one is what `Finish` corrects with the authoritative answer. The progress
+  message is untouched. If Slack had already finalized the stream (the stop answers
+  `message_not_in_streaming_state`), the adapter restores `processing` after opening the
+  replacement, so the loading indicator and stop button come back. A refused replacement
+  falls back to patching the finalized message: streaming stops, but the answer still lands.
 - **Status and title, two tiers:**
   - *Declared as an agent* (`slack/manifest.yaml`, Slack's agent messaging
     experience): `agents.sessions.setStatus` takes real lifecycle values that map onto
@@ -748,17 +747,16 @@ Constraints and behaviours:
       for explicit search requests, passes `action_token`, constrains content types, and
       returns source links. Decide permission and retention rules before enabling search;
       treat retrieved content as untrusted input.
-    - **Progress (chosen):** Keep the timeline stream for simple work, and rotate it before
-      Slack's [10-minute stream limit](https://docs.slack.dev/reference/methods/chat.startStream#timeout)
-      so a long turn keeps its task timeline and stop control. When a second distinct tool
-      title is observed, stop the stream with `session_status: processing` and promote the same
-      message to a plan; if Slack has already closed a single-task stream, replace it with a
-      task card. The plan's top-level title follows the latest running row, and returns to
-      `Work in progress` when no row is running but the agent continues. Keep at most 40
-      distinct rows plus one aggregate row, fold repeated titles
-      into their row with a count, expose safe titles/status only, and coalesce `chat.update`
-      to Slack's three-second cadence with a fresh `block_id` per plan update. Post the final
-      answer separately so the report remains visible. Renew `processing`/`suspended` status
+    - **Progress (chosen):** Render each visible assistant message as its own reply, and post
+      observed tool progress in a separate Block Kit message: a task card for one step, a plan
+      once a second distinct title appears. Rotate a long reply segment before Slack's
+      [10-minute stream limit](https://docs.slack.dev/reference/methods/chat.startStream#timeout)
+      so the stream and stop control stay live; the progress message is untouched. The plan's
+      top-level title follows the latest running row, and returns to `Work in progress` when
+      no row is running but the agent continues. Keep at most 40 distinct rows plus one
+      aggregate row, fold repeated titles into their row with a count, expose safe
+      titles/status only, and coalesce `chat.update` to Slack's three-second cadence with a
+      fresh `block_id` per plan update. Renew `processing`/`suspended` status
       before Slack's one-hour lease expires — a failed renewal is retried within minutes,
       not a full interval — preserving the stop control. On startup, use the persisted
       message handle to mark an unfinished report interrupted before ingress; the self-DM
@@ -845,7 +843,7 @@ threads(thread_key PK,            -- app: workspace:channel:thread_ts; self_dm: 
         session_name, session_path, session_id, cwd, project_dir,
         state,                    -- warm | cold | deleted
         last_seq, leaf_id,        -- replay cursor (persist on settle and periodically)
-        progress_ts,              -- in-flight Slack reply/report handle
+        progress_ts,              -- in-flight Slack reply segment handle
         observed_ts,              -- newest message a prompt has already carried
         created_at, last_active)
 
@@ -890,18 +888,21 @@ Rules:
   `event_id`s. Claiming by event id spent two turns, and posted two answers, on one
   request. A failure to *write* the claim blocks the turn: running the prompt once, late,
   beats running it twice.
-- **`progress_ts` is persisted only while a reply is in flight.** A successful terminal
-  render clears the matching handle. Before ingress starts, recovery routes to the surface
-  that owns the thread and marks the leftover reply interrupted — stopping the stream and
-  replacing its blocks on the app surface, or replacing the patched placeholder on the
-  self-DM — restores the session to `active`, and clears the handle only after Slack accepts
-  the update. Only a stream that is still open is treated as interrupted: when Slack answers
+- **`progress_ts` is persisted only while a reply segment is in flight.** A finalized
+  narration segment clears the matching handle; a successful terminal render clears the
+  last one. Before ingress starts, recovery routes to the surface that owns the thread and
+  marks the leftover segment interrupted — stopping the stream and replacing its blocks on
+  the app surface, or replacing the patched placeholder on the self-DM — restores the
+  session to `active`, and clears the handle only after Slack accepts the update. Only a
+  stream that is still open is treated as interrupted: when Slack answers
   `message_not_in_streaming_state`, recovery clears the handle without editing the message,
   because the reply was already finalized and replacing it would erase a delivered answer.
-  Schema 11 clears the handles earlier builds wrote but never cleared, once, so that upgrade
-  cannot turn every completed reply into an interruption notice. This does not resume a stream
-  the new process never held; subsequent Pi output may start a new reply. Only the message
-  timestamp is stored, never progress titles, tool arguments or output.
+  The separate progress/plan message is not a recovery target: it is progress state, not a
+  reply, and a restart leaves it as it was. Schema 11 clears the handles earlier builds wrote
+  but never cleared, once, so that upgrade cannot turn every completed reply into an
+  interruption notice. This does not resume a stream the new process never held; subsequent
+  Pi output may start a new reply. Only the message timestamp is stored, never progress
+  titles, tool arguments or output.
 - **`deleted` is a state, not a delete**, so the thread key stays reserved.
 - **The current schema writes `threads`, `seen`, session-tool bindings, and pending UI routes.** A
   new tool-enabled session commits its thread row and binding in one transaction before
@@ -1327,3 +1328,4 @@ drive the adapter without a workspace.
 | 18 | Use timeline progress for simple work and promote observed multi-step work to a bounded plan | Short turns stay lightweight; plans reflect only observed tool events, safe titles and statuses—not guessed plans, arguments, output or private reasoning. The final answer remains separate, while processing status and stop remain continuous. |
 | 19 | Steering a running turn is an explicit, requester-only command; a mid-turn message stays queued by default | A steer cannot be withdrawn and threads are shared, so making replies interrupt would let one person redirect another's work. pi's reported steering queue, not local timing, decides the status. |
 | 20 | A queued message waits on the running turn's progress, not a fixed total; a tool's explicit timeout replaces the default inactivity budget | A healthy two-minute turn must not cancel the follow-up, while a silent tool still needs a bounded answer. Timeout metadata is already in the tool start event, so the card can show it without exposing arguments. |
+| 21 | One Slack message per visible assistant message; tool progress in its own message | A model's narration before a tool call and the answer after it are different messages, and merging them hid which text was the answer. Keeping the plan separate means progress can neither replace nor absorb reply text, and a narrated step is delivered when it ends instead of at settlement. This supersedes the single-reply timeline promotion in decision 18. |

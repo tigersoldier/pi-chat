@@ -41,6 +41,7 @@ type fakeRenderer struct{}
 
 func (fakeRenderer) Start(context.Context) error          { return nil }
 func (fakeRenderer) Delta(context.Context, string) error  { return nil }
+func (fakeRenderer) EndSegment(context.Context) error     { return nil }
 func (fakeRenderer) Finish(context.Context, string) error { return nil }
 func (fakeRenderer) Fail(context.Context, error) error    { return nil }
 

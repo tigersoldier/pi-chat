@@ -252,6 +252,11 @@ type Renderer interface {
 	// Delta appends visible text in order. It may be called without a successful
 	// Start so the renderer can retain partial text for Finish or Fail.
 	Delta(ctx context.Context, text string) error
+	// EndSegment finalizes the current visible assistant message. The core calls
+	// it after a message that ended in a tool call, so the next Delta starts a
+	// new message instead of appending to the narration before the tool. It is a
+	// no-op when the segment rendered no visible message.
+	EndSegment(ctx context.Context) error
 	// Finish presents the authoritative final answer, which supersedes
 	// whatever was streamed. It may be called without a successful Start, if
 	// the agent only provided final text or creating the reply failed.
