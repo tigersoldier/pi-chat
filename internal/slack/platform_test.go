@@ -804,8 +804,11 @@ func TestLongTurnRotatesTheReplyStreamBeforeSlackClosesIt(t *testing.T) {
 	if got := calls[6].params["markdown_text"]; got != "firstsecond" {
 		t.Fatalf("final answer = %q, want the authoritative text in the newest message", got)
 	}
-	if got := r.Progress(); got != "1700000000.000002" {
-		t.Fatalf("progress = %q, want the newest reply message", got)
+	if got := r.ts; got != "1700000000.000002" {
+		t.Fatalf("reply handle = %q, want the newest reply message", got)
+	}
+	if got := r.Progress(); got != "" {
+		t.Fatalf("Progress() = %q after Finish, want empty for a finalized segment", got)
 	}
 }
 
@@ -974,8 +977,53 @@ func TestEachVisibleMessageGetsItsOwnSlackMessage(t *testing.T) {
 	if calls[4].params["ts"] != "1700000000.000002" {
 		t.Fatalf("second message stream ts = %v, want a new message", calls[4].params["ts"])
 	}
-	if r.Progress() != "1700000000.000002" {
-		t.Fatalf("progress = %q, want the last reply message", r.Progress())
+	if r.ts != "1700000000.000002" {
+		t.Fatalf("reply handle = %q, want the last reply message", r.ts)
+	}
+	if r.Progress() != "" {
+		t.Fatalf("Progress() = %q after Finish, want empty for a finalized segment", r.Progress())
+	}
+}
+
+func TestProgressNamesOnlyTheOpenSegment(t *testing.T) {
+	stub := &stubSlack{}
+	uniqueMessageTS(stub)
+	r := newTestRenderer(t, stub, "stream")
+	ctx := context.Background()
+
+	if err := r.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Delta(ctx, "Narration."); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.Progress(); got != "1700000000.000001" {
+		t.Fatalf("Progress() while open = %q, want the stream handle", got)
+	}
+	if err := r.EndSegment(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.Progress(); got != "" {
+		t.Fatalf("Progress() after EndSegment = %q, want empty", got)
+	}
+	if r.ts != "1700000000.000001" {
+		t.Fatalf("finalized handle = %q, want it retained for Finish", r.ts)
+	}
+
+	if err := r.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Delta(ctx, "Answer."); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.Progress(); got != "1700000000.000002" {
+		t.Fatalf("Progress() for the next segment = %q, want its own stream handle", got)
+	}
+	if err := r.Finish(ctx, "Answer."); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.Progress(); got != "" {
+		t.Fatalf("Progress() after Finish = %q, want empty", got)
 	}
 }
 
@@ -1016,8 +1064,8 @@ func TestNarrationAndAnswerStreamSeparatelyWithAPlan(t *testing.T) {
 	if r.progressTS != "1700000000.000001" {
 		t.Fatalf("plan handle = %q, want the first post", r.progressTS)
 	}
-	if r.Progress() != "1700000000.000003" {
-		t.Fatalf("answer handle = %q, want the second reply message", r.Progress())
+	if r.ts != "1700000000.000003" {
+		t.Fatalf("answer handle = %q, want the second reply message", r.ts)
 	}
 }
 
@@ -1047,8 +1095,8 @@ func TestFinishPostsANewMessageAfterAFinalizedSegment(t *testing.T) {
 	if got := stub.recorded()[3].params["markdown_text"]; got != "The answer." {
 		t.Fatalf("final message = %v, want the answer in its own message", got)
 	}
-	if r.Progress() != "1700000000.000002" {
-		t.Fatalf("progress = %q, want the final answer message", r.Progress())
+	if r.ts != "1700000000.000002" {
+		t.Fatalf("answer handle = %q, want the final answer message", r.ts)
 	}
 }
 
@@ -1075,6 +1123,87 @@ func TestEndSegmentPostsTextWhenStartFailed(t *testing.T) {
 	}
 	if got := stub.recorded()[3].params["markdown_text"]; got != "Narration." {
 		t.Fatalf("posted narration = %v", got)
+	}
+}
+
+func TestEndSegmentKeepsTheSegmentOpenWhenStoppingFails(t *testing.T) {
+	stops := 0
+	stub := &stubSlack{policy: func(method string, _ map[string]any) string {
+		if method == "chat.stopStream" {
+			stops++
+			if stops == 1 {
+				return "internal_error"
+			}
+		}
+		return ""
+	}}
+	r := newTestRenderer(t, stub, "stream")
+	ctx := context.Background()
+
+	if err := r.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Delta(ctx, "Narration."); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.EndSegment(ctx); err == nil {
+		t.Fatal("a failed stream stop should be reported")
+	}
+	if !r.segmentOpen || r.text.String() != "Narration." || r.ts == "" {
+		t.Fatalf("failed finalization lost the segment: open=%v text=%q ts=%q", r.segmentOpen, r.text.String(), r.ts)
+	}
+	if r.Progress() == "" {
+		t.Fatal("the still-open segment should keep a recovery handle")
+	}
+
+	if err := r.EndSegment(ctx); err != nil {
+		t.Fatalf("retry EndSegment: %v", err)
+	}
+	if r.segmentOpen || r.endedText != "Narration." {
+		t.Fatalf("successful retry = open:%v ended:%q, want the segment finalized", r.segmentOpen, r.endedText)
+	}
+}
+
+func TestEndSegmentKeepsTextWhenPostingFails(t *testing.T) {
+	posts := 0
+	stub := &stubSlack{policy: func(method string, _ map[string]any) string {
+		switch method {
+		case "chat.startStream":
+			return "invalid_thread_ts"
+		case "chat.postMessage":
+			posts++
+			if posts <= 2 {
+				return "internal_error"
+			}
+		}
+		return ""
+	}}
+	r := newTestRenderer(t, stub, "stream")
+	ctx := context.Background()
+
+	if err := r.Start(ctx); err == nil {
+		t.Fatal("the failed start should be reported")
+	}
+	if err := r.Delta(ctx, "Narration."); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.EndSegment(ctx); err == nil {
+		t.Fatal("a failed segment post should be reported")
+	}
+	if !r.segmentOpen || r.text.String() != "Narration." || r.ts != "" {
+		t.Fatalf("failed finalization lost the text: open=%v text=%q ts=%q", r.segmentOpen, r.text.String(), r.ts)
+	}
+
+	if err := r.EndSegment(ctx); err != nil {
+		t.Fatalf("retry EndSegment: %v", err)
+	}
+	if r.segmentOpen || r.endedText != "Narration." || r.ts == "" {
+		t.Fatalf("successful retry = open:%v ended:%q ts=%q, want the narration posted", r.segmentOpen, r.endedText, r.ts)
+	}
+	calls := stub.recorded()
+	last := calls[len(calls)-1]
+	if last.method != "chat.postMessage" || last.params["markdown_text"] != "Narration." {
+		t.Fatalf("last call = %+v, want the narration posted", last)
 	}
 }
 
@@ -1225,8 +1354,8 @@ func TestTaskProgressUsesASeparateMessage(t *testing.T) {
 	if got := strings.Join(stub.methods(), ","); got != want {
 		t.Fatalf("calls = %v, want the answer stream separate from the task card", got)
 	}
-	if r.Progress() != "1700000000.000002" {
-		t.Fatalf("reply handle = %q, want the stream message", r.Progress())
+	if r.ts != "1700000000.000002" {
+		t.Fatalf("reply handle = %q, want the stream message", r.ts)
 	}
 	if r.progressTS != "1700000000.000001" {
 		t.Fatalf("progress handle changed to %q, want the task message untouched", r.progressTS)
@@ -1287,7 +1416,7 @@ func TestTwoStepsPostAPlanAndKeepTheReplySeparate(t *testing.T) {
 	if got := strings.Join(stub.methods(), ","); got != want {
 		t.Fatalf("calls = %v, want the plan and the answer in separate messages", got)
 	}
-	if r.progressTS == r.Progress() {
+	if r.progressTS == r.ts {
 		t.Fatalf("plan and answer share message %q", r.progressTS)
 	}
 }
@@ -1699,7 +1828,7 @@ func TestTaskUpdateFailureKeepsTheReplyIndependent(t *testing.T) {
 	if err := r.Finish(ctx, "answer"); err != nil {
 		t.Fatal(err)
 	}
-	if r.Progress() == "" {
+	if r.ts == "" {
 		t.Fatal("the reply lost its handle after a progress failure")
 	}
 	if r.progressTS == "" || r.progressDirty {

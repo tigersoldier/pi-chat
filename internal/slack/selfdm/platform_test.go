@@ -546,6 +546,93 @@ func TestRendererSplitsALongAnswer(t *testing.T) {
 	}
 }
 
+// TestEndSegmentSplitsALongNarration: an intermediate message longer than one
+// Slack message continues in further messages instead of dropping its tail.
+func TestEndSegmentSplitsALongNarration(t *testing.T) {
+	s, _, stub, _ := surfaceFor(t, map[string]func(url.Values) string{
+		"chat.postMessage": postCounter(),
+		"chat.update":      func(url.Values) string { return `{"ok":true}` },
+	})
+	ctx := context.Background()
+	s.plat.flush = time.Hour
+
+	r, err := s.plat.StartTurn(ctx, bot.Message{Thread: bot.Thread{Channel: "D1", ThreadTS: "5.0"}})
+	if err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+	if err := r.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	long := strings.Repeat("x", maxMessage+10)
+	if err := r.Delta(ctx, long); err != nil {
+		t.Fatalf("Delta: %v", err)
+	}
+	if err := r.EndSegment(ctx); err != nil {
+		t.Fatalf("EndSegment: %v", err)
+	}
+
+	if n := stub.count("chat.update"); n != 1 {
+		t.Fatalf("chat.update called %d times, want 1", n)
+	}
+	if got := len(stub.params("chat.update", 0).Get("text")); got != maxMessage {
+		t.Errorf("the first message carries %d bytes, want %d", got, maxMessage)
+	}
+	if n := stub.count("chat.postMessage"); n != 2 {
+		t.Fatalf("chat.postMessage called %d times, want the placeholder and one continuation", n)
+	}
+	if got := stub.params("chat.postMessage", 1).Get("text"); got != strings.Repeat("x", 10) {
+		t.Errorf("the continuation = %q…, want the remaining 10 bytes", got[:min(20, len(got))])
+	}
+	if rr := r.(*renderer); rr.segmentOpen || rr.endedText != long {
+		t.Fatalf("segment state = open:%v ended:%d bytes, want finalized", rr.segmentOpen, len(rr.endedText))
+	}
+}
+
+// TestEndSegmentKeepsStateWhenUpdateFails: a transient Slack failure must not
+// discard the narration or mark the segment finalized; a retry can deliver it.
+func TestEndSegmentKeepsStateWhenUpdateFails(t *testing.T) {
+	updates := 0
+	s, _, stub, _ := surfaceFor(t, map[string]func(url.Values) string{
+		"chat.postMessage": postCounter(),
+		"chat.update": func(url.Values) string {
+			updates++
+			if updates == 1 {
+				return `{"ok":false,"error":"internal_error"}`
+			}
+			return `{"ok":true}`
+		},
+	})
+	ctx := context.Background()
+	s.plat.flush = time.Hour
+
+	r, err := s.plat.StartTurn(ctx, bot.Message{Thread: bot.Thread{Channel: "D1", ThreadTS: "5.0"}})
+	if err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+	if err := r.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if err := r.Delta(ctx, "Narration."); err != nil {
+		t.Fatalf("Delta: %v", err)
+	}
+	if err := r.EndSegment(ctx); err == nil {
+		t.Fatal("a failed update should be reported")
+	}
+	rr := r.(*renderer)
+	if !rr.segmentOpen || rr.text.String() != "Narration." || rr.Progress() == "" {
+		t.Fatalf("failed finalization lost the segment: open=%v text=%q progress=%q", rr.segmentOpen, rr.text.String(), rr.Progress())
+	}
+	if err := r.EndSegment(ctx); err != nil {
+		t.Fatalf("retry EndSegment: %v", err)
+	}
+	if rr.segmentOpen || rr.endedText != "Narration." || rr.Progress() != "" {
+		t.Fatalf("successful retry = open:%v ended:%q progress:%q, want finalized", rr.segmentOpen, rr.endedText, rr.Progress())
+	}
+	if got := stub.params("chat.update", 1).Get("text"); got != "Narration." {
+		t.Errorf("retried narration update = %q, want the original text", got)
+	}
+}
+
 // TestFailKeepsThePartialAnswer: a turn that failed after saying something must
 // say both.
 func TestFailKeepsThePartialAnswer(t *testing.T) {

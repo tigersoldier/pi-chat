@@ -3018,6 +3018,73 @@ func (r *deltaHandleRenderer) Delta(ctx context.Context, text string) error {
 	return r.recordingRenderer.Delta(ctx, text)
 }
 
+// openHandleRenderer reports a handle only while its segment is open, the way
+// the Slack renderers do after EndSegment clears Progress.
+type openHandleRenderer struct {
+	recordingRenderer
+	handleMu sync.Mutex
+	ts       string
+	open     bool
+}
+
+func (r *openHandleRenderer) Start(ctx context.Context) error {
+	r.handleMu.Lock()
+	r.ts = "1700000003.000001"
+	r.open = true
+	r.handleMu.Unlock()
+	return r.recordingRenderer.Start(ctx)
+}
+
+func (r *openHandleRenderer) Progress() string {
+	r.handleMu.Lock()
+	defer r.handleMu.Unlock()
+	if !r.open {
+		return ""
+	}
+	return r.ts
+}
+
+func (r *openHandleRenderer) EndSegment(ctx context.Context) error {
+	r.handleMu.Lock()
+	r.open = false
+	r.handleMu.Unlock()
+	return r.recordingRenderer.EndSegment(ctx)
+}
+
+func TestFlushClearsAFinalizedHandleWithoutRestoringIt(t *testing.T) {
+	b, _, st := newTestBot(t)
+	b.cfg.Render.FlushMS = 5
+	th := seedStopThread(t, b, st)
+	r := &openHandleRenderer{}
+	turn := newTurnState()
+	log := discardLogger()
+	turn.feed(gwclient.Event{Type: "message_start"}, log)
+	turn.feed(textDelta(t, "narration"), log)
+	turn.feed(assistantMessageEnd(t, "toolUse", ""), log)
+
+	stop := th.flush(context.Background(), turn, r)
+	defer stop()
+	waitFor(t, "the finalized segment", func() bool {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return r.segmentEnds == 1
+	})
+	waitFor(t, "the cleared reply handle", func() bool {
+		row, ok, err := st.Thread(context.Background(), th.key)
+		return err == nil && ok && row.ProgressTS == ""
+	})
+	// Let the flush ticker run after the segment finalized. It must not
+	// re-persist the closed handle through Progress.
+	time.Sleep(30 * time.Millisecond)
+	row, ok, err := st.Thread(context.Background(), th.key)
+	if err != nil || !ok {
+		t.Fatalf("read thread row: ok=%v err=%v", ok, err)
+	}
+	if row.ProgressTS != "" {
+		t.Fatalf("progress handle after a finalized segment = %q, want empty", row.ProgressTS)
+	}
+}
+
 func TestFlushPersistsAHandleChangedByATick(t *testing.T) {
 	b, _, st := newTestBot(t)
 	b.cfg.Render.FlushMS = 5
