@@ -733,7 +733,7 @@ func (b *Bot) startTurn(ctx context.Context, th *thread, m Message) {
 				b.reply(fallbackCtx, Notice{Thread: &m.Thread, UserID: m.UserID, Text: ":warning: pi-chat: " + PublicMessage(err)})
 				fallbackCancel()
 			} else {
-				th.clearProgress(terminalCtx, r)
+				th.clearProgress(terminalCtx)
 			}
 			cancel()
 			b.failRequest(ctx, m)

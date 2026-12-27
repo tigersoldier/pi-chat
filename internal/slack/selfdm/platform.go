@@ -517,34 +517,53 @@ func (r *renderer) Start(ctx context.Context) error {
 
 // EndSegment finalizes the current visible assistant message. The next Start
 // posts a new message, so narration before a tool call is not merged with the
-// answer that follows it.
+// answer that follows it. A long message continues in further messages rather
+// than dropping its tail.
 func (r *renderer) EndSegment(ctx context.Context) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if !r.segmentOpen {
 		return nil
 	}
+	text := r.text.String()
+	pieces := splitForSlack(text)
 	var err error
 	if r.ts != "" {
-		err = r.flush(ctx)
-	} else if strings.TrimSpace(r.text.String()) != "" {
+		err = r.plat.update(ctx, r.channel, r.ts, pieces[0])
+	} else if strings.TrimSpace(text) != "" {
 		var ts string
-		ts, err = r.plat.post(ctx, r.channel, r.threadTS, r.text.String())
+		ts, err = r.plat.post(ctx, r.channel, r.threadTS, pieces[0])
 		if err == nil {
 			r.ts = ts
 		}
 	}
-	r.endedText = r.text.String()
+	if err == nil {
+		for _, piece := range pieces[1:] {
+			if _, err = r.plat.post(ctx, r.channel, r.threadTS, piece); err != nil {
+				break
+			}
+		}
+	}
+	if err != nil {
+		// Keep the segment open so Finish, Fail, or a retry can deliver it.
+		return err
+	}
+	r.endedText = text
 	r.segmentOpen = false
 	r.text.Reset()
-	return err
+	r.lastFlush = time.Now()
+	return nil
 }
 
-// Progress names the message this renderer is writing into, so the core can
-// record which reply a restart interrupted.
+// Progress names the open message this renderer is writing into. Once the
+// segment is finalized it reports empty so later ticks do not re-persist a
+// closed handle.
 func (r *renderer) Progress() string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if !r.segmentOpen {
+		return ""
+	}
 	return r.ts
 }
 

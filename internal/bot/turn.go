@@ -530,7 +530,7 @@ func (th *thread) runTurn(ctx context.Context, m Message, r Renderer) error {
 		if err := r.Finish(ctx, final); err != nil {
 			return publicError("the answer was produced, but the chat message could not be updated", err)
 		}
-		th.clearProgress(ctx, r)
+		th.clearProgress(ctx)
 		th.touch()
 		th.b.completeRequest(ctx, m)
 		return nil
@@ -764,7 +764,7 @@ waitForCompletion:
 		}
 	}
 	if delivered {
-		th.clearProgress(terminalCtx, r)
+		th.clearProgress(terminalCtx)
 	}
 	if waitErr == nil && client != nil && !st.sessionDeleted() {
 		th.saveCursorAfterActivity(ctx, client)
@@ -3058,7 +3058,7 @@ func (th *thread) flush(ctx context.Context, st *turnState, r Renderer) func() {
 					} else {
 						// The message is terminal; a crash now must not mark it
 						// as an interrupted reply.
-						th.clearProgress(renderCtx, r)
+						th.clearProgress(renderCtx)
 					}
 					started = false
 					startAttempted = false

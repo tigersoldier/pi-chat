@@ -1096,15 +1096,12 @@ func (th *thread) noteProgress(ctx context.Context, r Renderer) {
 	th.rowMu.Unlock()
 }
 
-// clearProgress forgets the handle only after the renderer has reached a
-// terminal Slack state. A failed terminal write leaves the handle for startup
-// recovery.
-func (th *thread) clearProgress(ctx context.Context, r Renderer) {
-	reporter, ok := r.(ProgressReporter)
-	if !ok {
-		return
-	}
-	ts := reporter.Progress()
+// clearProgress forgets the persisted handle only after the renderer has
+// reached a terminal Slack state. A failed terminal write leaves the handle for
+// startup recovery. The thread owns the persisted handle; the renderer's
+// Progress may already be empty once its segment is finalized.
+func (th *thread) clearProgress(ctx context.Context) {
+	ts := th.snapshot().ProgressTS
 	if ts == "" {
 		return
 	}

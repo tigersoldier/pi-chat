@@ -914,11 +914,15 @@ func (r *renderer) updateProgressLocked(ctx context.Context, force bool) error {
 	return nil
 }
 
-// Progress names the last reply message this turn wrote, so the core can clear
-// a restart handle after a segment is finalized and after the turn ends.
+// Progress names the open reply message this turn is writing into. Once a
+// segment is finalized there is nothing for restart recovery to interrupt, so
+// it reports empty and later ticks do not re-persist the finalized handle.
 func (r *renderer) Progress() string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if !r.segmentOpen {
+		return ""
+	}
 	return r.ts
 }
 
@@ -1053,13 +1057,18 @@ func (r *renderer) EndSegment(ctx context.Context) error {
 			result = fmt.Errorf("apply the finished reply segment: %w", err)
 		}
 	}
-	r.endedText = r.text.String()
-	r.segmentOpen = false
-	r.text.Reset()
 	if r.log != nil {
 		r.log.Debug("finished Slack reply segment", "message_ts", r.ts, "error", result)
 	}
-	return result
+	if result != nil {
+		// Keep the segment open so the core retains its handle and text; Finish,
+		// Fail, or a retry can close or repair the message after the failure.
+		return result
+	}
+	r.endedText = r.text.String()
+	r.segmentOpen = false
+	r.text.Reset()
+	return nil
 }
 
 // Finish presents the authoritative answer in the last segment. Narration
