@@ -79,6 +79,8 @@ func TestCommandScope(t *testing.T) {
 		{"abort", true, true},
 		{"model", false, false},
 		{"model", true, true},
+		{"reload", false, false},
+		{"reload", true, true},
 		{"stop", false, false},
 		{"stop", true, true},
 	}
@@ -122,7 +124,7 @@ func TestDispatchHelpListsTheCommandsOfItsContext(t *testing.T) {
 		text := platform.postedNotices()[0].Text
 		if !strings.Contains(text, "@pi /status") || !strings.Contains(text, "@pi /delete") ||
 			!strings.Contains(text, "@pi /abort") || !strings.Contains(text, "@pi /model [provider/model]") ||
-			!strings.Contains(text, "@pi /stop") {
+			!strings.Contains(text, "@pi /reload") || !strings.Contains(text, "@pi /stop") {
 			t.Errorf("the thread help does not list the implemented thread commands:\n%s", text)
 		}
 		if strings.Contains(text, "not in this build yet") {
@@ -433,6 +435,7 @@ func TestDispatchControlCommandsDoNotReachTheAgentWithoutASession(t *testing.T) 
 	}{
 		{"abort", "no session"},
 		{"model", "no session"},
+		{"reload", "no session"},
 		{"stop", "no session"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -470,8 +473,8 @@ func TestAbortCommandWithoutRunningTurn(t *testing.T) {
 	}
 }
 
-func TestModelAndStopRefuseDuringAThreadTurn(t *testing.T) {
-	for _, name := range []string{"model", "stop"} {
+func TestModelReloadAndStopRefuseDuringAThreadTurn(t *testing.T) {
+	for _, name := range []string{"model", "reload", "stop"} {
 		t.Run(name, func(t *testing.T) {
 			b, platform, _ := newTestBot(t)
 			thread := Thread{Workspace: "T1", Channel: "C1", ThreadTS: "1700000000.000100"}
@@ -491,10 +494,177 @@ func TestModelAndStopRefuseDuringAThreadTurn(t *testing.T) {
 			if text := platform.postedNotices()[0].Text; !strings.Contains(text, "turn is running") {
 				t.Errorf("the answer %q does not explain the refusal", text)
 			}
-			if stopped := b.life.(*fakeLifecycle).stoppedSessions(); len(stopped) != 0 {
+			life := b.life.(*fakeLifecycle)
+			if stopped := life.stoppedSessions(); len(stopped) != 0 {
 				t.Errorf("stopped sessions = %v, want none while a turn runs", stopped)
 			}
+			if reloaded := life.reloadedSessions(); len(reloaded) != 0 {
+				t.Errorf("reloaded sessions = %v, want none while a turn runs", reloaded)
+			}
 		})
+	}
+}
+
+func TestReloadRestartsOnlyTheOwnedSessionAndKeepsItsRow(t *testing.T) {
+	b, platform, st := newTestBot(t)
+	thread := Thread{Workspace: "T1", Channel: "C1", ThreadTS: "1700000000.000100"}
+	seedThread(t, st, store.ThreadRow{
+		ThreadKey: thread.Key(), WorkspaceID: thread.Workspace, ChannelID: thread.Channel,
+		ThreadTS: thread.ThreadTS, SessionName: "owned", SessionPath: "/sessions/a.jsonl",
+		State: store.StateWarm,
+	})
+
+	b.HandleCommand(context.Background(), commandRequest(thread.ThreadTS, "/reload"))
+
+	waitFor(t, "the reload result", func() bool { return len(platform.postedNotices()) == 1 })
+	if got := lifecycleFor(t, b).reloadedSessions(); len(got) != 1 || got[0] != "/sessions/a.jsonl" {
+		t.Fatalf("reloaded sessions = %v, want only the thread's session", got)
+	}
+	row, found, err := st.Thread(context.Background(), thread.Key())
+	if err != nil || !found {
+		t.Fatalf("thread row: found=%v err=%v", found, err)
+	}
+	if row.SessionPath != "/sessions/a.jsonl" || row.State != store.StateCold {
+		t.Errorf("reload did not preserve the session as cold: %+v", row)
+	}
+	if text := platform.postedNotices()[0].Text; !strings.Contains(text, "Reloaded pi") || !strings.Contains(text, "MCP tools") {
+		t.Errorf("the answer does not explain what reload does: %q", text)
+	}
+}
+
+func TestReloadRetriesTheTransientDetachRace(t *testing.T) {
+	b, platform, st := newTestBot(t)
+	thread := Thread{Workspace: "T1", Channel: "C1", ThreadTS: "1700000000.000100"}
+	seedThread(t, st, store.ThreadRow{
+		ThreadKey: thread.Key(), WorkspaceID: thread.Workspace, ChannelID: thread.Channel,
+		ThreadTS: thread.ThreadTS, SessionName: "owned", SessionPath: "/sessions/a.jsonl",
+		State: store.StateWarm,
+	})
+	life := lifecycleFor(t, b)
+	life.failReloadSequence(&gwclient.ResponseError{Code: protocol.CodeReloadBusy})
+
+	r := request{thread: &thread, channel: thread.Channel, userID: "U1", workspace: thread.Workspace}
+	if err := b.cmdReload(context.Background(), r, ""); err != nil {
+		t.Fatalf("cmdReload after a transient detach refusal: %v", err)
+	}
+	if got := life.reloadCallCount(); got != 2 {
+		t.Errorf("reload calls = %d, want one retry after reload_busy", got)
+	}
+	if got := life.reloadedSessions(); len(got) != 1 || got[0] != "/sessions/a.jsonl" {
+		t.Errorf("reloaded sessions = %v, want the owned session", got)
+	}
+	if got := platform.postedNotices(); len(got) != 1 || !strings.Contains(got[0].Text, "Reloaded pi") {
+		t.Errorf("reload answer = %+v", got)
+	}
+}
+
+func TestReloadOfANotRunningSessionKeepsItsRow(t *testing.T) {
+	b, platform, st := newTestBot(t)
+	thread := Thread{Workspace: "T1", Channel: "C1", ThreadTS: "1700000000.000100"}
+	seedThread(t, st, store.ThreadRow{
+		ThreadKey: thread.Key(), WorkspaceID: thread.Workspace, ChannelID: thread.Channel,
+		ThreadTS: thread.ThreadTS, SessionName: "owned", SessionPath: "/sessions/a.jsonl",
+		State: store.StateCold,
+	})
+	lifecycleFor(t, b).failReloadSequence(&gwclient.ResponseError{
+		Code: protocol.CodeUnknownSession, Message: "session is not live",
+	})
+
+	b.HandleCommand(context.Background(), commandRequest(thread.ThreadTS, "/reload"))
+
+	waitFor(t, "the answer", func() bool { return len(platform.postedNotices()) == 1 })
+	if text := platform.postedNotices()[0].Text; !strings.Contains(text, "not running") {
+		t.Errorf("the answer does not explain that no process was running: %q", text)
+	}
+	row, found, err := st.Thread(context.Background(), thread.Key())
+	if err != nil || !found || row.SessionPath != "/sessions/a.jsonl" {
+		t.Errorf("a cold reload lost the session row: row=%+v found=%v err=%v", row, found, err)
+	}
+}
+
+func TestReloadReportsAPersistentBusyRefusal(t *testing.T) {
+	b, platform, st := newTestBot(t)
+	thread := Thread{Workspace: "T1", Channel: "C1", ThreadTS: "1700000000.000100"}
+	seedThread(t, st, store.ThreadRow{
+		ThreadKey: thread.Key(), WorkspaceID: thread.Workspace, ChannelID: thread.Channel,
+		ThreadTS: thread.ThreadTS, SessionName: "owned", SessionPath: "/sessions/a.jsonl",
+		State: store.StateWarm,
+	})
+	busy := &gwclient.ResponseError{Code: protocol.CodeReloadBusy}
+	life := lifecycleFor(t, b)
+	life.failReloadSequence(busy, busy, busy, busy, busy)
+
+	r := request{thread: &thread, channel: thread.Channel, userID: "U1", workspace: thread.Workspace}
+	if err := b.cmdReload(context.Background(), r, ""); err != nil {
+		t.Fatalf("cmdReload with another client attached: %v", err)
+	}
+	if got := life.reloadCallCount(); got != 5 {
+		t.Errorf("reload calls = %d, want the bounded retry count", got)
+	}
+	if got := life.reloadedSessions(); len(got) != 0 {
+		t.Errorf("reloaded sessions = %v, want none after a persistent refusal", got)
+	}
+	if got := platform.postedNotices(); len(got) != 1 ||
+		!strings.Contains(got[0].Text, "another client is attached") {
+		t.Errorf("reload answer = %+v", got)
+	}
+}
+
+func TestReloadReleasesTheThreadConnectionBeforeReloading(t *testing.T) {
+	b, platform, _ := newTestBot(t)
+	th, _ := steerTestThread(t, b, "U1", false)
+	startRecordingGateway(t, th, "queued", false)
+	client := th.client
+
+	var liveDuringReload bool
+	var clientErr error
+	life := lifecycleFor(t, b)
+	life.onReload = func(string) {
+		liveDuringReload = th.live() != nil
+		clientErr = client.Err()
+	}
+
+	b.HandleCommand(context.Background(), steerCommand("U1", "/reload"))
+
+	waitFor(t, "the reload answer", func() bool { return len(platform.postedNotices()) == 1 })
+	if liveDuringReload {
+		t.Error("the thread connection was still bound when the gateway reload ran")
+	}
+	if !errors.Is(clientErr, gwclient.ErrClosed) {
+		t.Errorf("the previous thread client was not closed before reload: %v", clientErr)
+	}
+	if got := life.reloadedSessions(); len(got) != 1 || got[0] != "/test-session.jsonl" {
+		t.Errorf("reloaded sessions = %v, want the thread's session", got)
+	}
+}
+
+func TestReloadRefusesAnObservedTurnReservation(t *testing.T) {
+	b, platform, st := newTestBot(t)
+	thread := Thread{Workspace: "T1", Channel: "C1", ThreadTS: "1700000000.000100"}
+	seedThread(t, st, store.ThreadRow{
+		ThreadKey: thread.Key(), WorkspaceID: thread.Workspace, ChannelID: thread.Channel,
+		ThreadTS: thread.ThreadTS, SessionName: "owned", SessionPath: "/sessions/a.jsonl",
+		State: store.StateWarm,
+	})
+	th, ok := b.tracked(thread)
+	if !ok {
+		t.Fatal("the seeded thread did not load")
+	}
+	cur := newTurnState()
+	cur.renderable.Store(true)
+	th.cur.Store(cur)
+
+	b.HandleCommand(context.Background(), commandRequest(thread.ThreadTS, "/reload"))
+
+	waitFor(t, "the busy answer", func() bool { return len(platform.postedNotices()) == 1 })
+	if text := platform.postedNotices()[0].Text; !strings.Contains(text, "turn is running") {
+		t.Errorf("the answer does not explain the refusal: %q", text)
+	}
+	if got := lifecycleFor(t, b).reloadedSessions(); len(got) != 0 {
+		t.Errorf("reloaded sessions = %v, want none while an observed turn is reserved", got)
+	}
+	if row := th.snapshot(); row.SessionPath != "/sessions/a.jsonl" || row.State != store.StateWarm {
+		t.Errorf("a refused reload changed the thread row: %+v", row)
 	}
 }
 

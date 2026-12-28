@@ -327,6 +327,11 @@ func isSessionAttached(err error) bool {
 	return errors.As(err, &response) && response.Code == protocol.CodeSessionAttached
 }
 
+func isReloadBusy(err error) bool {
+	var response *gwclient.ResponseError
+	return errors.As(err, &response) && response.Code == protocol.CodeReloadBusy
+}
+
 // forgetSession records that the thread's session is gone and releases the
 // connection that was bound to it.
 func (th *thread) forgetSession(ctx context.Context) {

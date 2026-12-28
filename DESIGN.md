@@ -332,6 +332,15 @@ rather than once per turn.
   thread can now have more than one session, and two of them under one name would leave the
   catalog ambiguous — for `@pi /resume`, and for anyone reading it. The suffix is the number
   of retired sessions, so a rebuilt database lands on the same names.
+- **`@pi /reload` restarts pi in place for the thread's session.** It releases the
+  thread's own connection first, then asks the gateway for a non-forced
+  `gw_reload_session`: a running turn or another attached client refuses rather than
+  interrupts, and a transient `reload_busy` from the just-closed connection is retried
+  briefly. The session file, conversation, worktree and recorded spawn configuration are
+  kept, and the replacement process loads current extensions and MCP tools. A session
+  whose pi process is no longer running (for example after gateway hibernation) has
+  nothing to restart; the command says so and the next message starts one with the
+  current configuration.
 
 **A message that arrives *while* a turn is running stays the next turn's prompt by
 default.** Steering is an explicit, requester-only command rather than a side effect of
@@ -537,6 +546,7 @@ steer, and any change to the gateway or the Slack manifest.
 | `/pi resume` | root | list outside sessions to adopt; pick with buttons |
 | `@pi /resume` | thread | list this thread's retired sessions and restore one here |
 | `@pi /new [<text>]` | thread | retire this thread's session and start a fresh one; `<text>`, when given, is its first prompt. The old session stays resumable with `@pi /resume` |
+| `@pi /reload` | thread | close pi-chat's binding, then `ReloadSession` (`gw_reload_session`, `force:false`, requires `control`) over the throwaway admin connection with the recorded spawn config; keeps the session/conversation and loads current extensions and MCP tools; refuses busy/shared sessions |
 | `@pi /abort` | thread | `Abort`; queued prompts survive by design |
 | `@pi /delete` | thread | confirm → `DeleteSession` → worktree/branch cleanup → row deleted |
 | `@pi /model [provider/model]` | thread | no argument lists configured models; an exact provider/model switches this session via `SetModel` |
@@ -1029,7 +1039,7 @@ Two gateway tokens (§3) — never the daemon's default token:
 
 | Token | File | Capabilities | Where used |
 |---|---|---|---|
-| admin | `admin_token_file` | `admin` (+ everything) | **one throwaway connection per lifecycle operation** — dial → `gw_new_session` / `gw_stop_session` / `gw_delete_session` → `Close` |
+| admin | `admin_token_file` | `admin` (+ everything) | **one throwaway connection per lifecycle operation** — dial → `gw_new_session` / `gw_reload_session` / `gw_stop_session` / `gw_delete_session` → `Close` |
 | thread | `thread_token_file` | `observe, prompt, interject, ui, control` — deliberately **no `admin`** | one long-lived connection per warm thread |
 
 Rationale: the many long-lived per-thread connections cannot destroy sessions even if a
