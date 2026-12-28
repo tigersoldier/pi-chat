@@ -140,6 +140,11 @@ func controls() map[string]control {
 			summary: "start a fresh session here; the previous one stays resumable",
 			run:     (*Bot).cmdNew,
 		},
+		"reload": {
+			scope:   scopeThread,
+			summary: "restart pi to load current extensions and MCP tools; the session is kept",
+			run:     (*Bot).cmdReload,
+		},
 		"abort": {
 			scope:   scopeThread,
 			summary: "cancel the running turn; queued prompts survive",
@@ -361,9 +366,23 @@ func (b *Bot) cmdModel(ctx context.Context, r request, arg string) error {
 // remain registered when the separate admin stop arrives. A persistent refusal
 // still fails safely; this never changes the stop's force=false behavior.
 func (b *Bot) stopAfterDetach(ctx context.Context, path string) error {
+	return b.retryAfterDetach(ctx, func() error { return b.life.StopSession(ctx, path) }, isSessionAttached)
+}
+
+// reloadAfterDetach retries only the gateway's reload_busy refusal. The same
+// gw_bye race can briefly keep this thread's just-closed connection registered;
+// another client or a running turn still refuses safely, because reload is
+// never forced.
+func (b *Bot) reloadAfterDetach(ctx context.Context, path string) error {
+	return b.retryAfterDetach(ctx, func() error { return b.life.ReloadSession(ctx, path) }, isReloadBusy)
+}
+
+// retryAfterDetach retries a lifecycle operation only while it is refused for
+// a transient attached-client race. A persistent refusal reaches the caller.
+func (b *Bot) retryAfterDetach(ctx context.Context, call func() error, retryable func(error) bool) error {
 	for attempt := range 5 {
-		err := b.life.StopSession(ctx, path)
-		if !isSessionAttached(err) || attempt == 4 {
+		err := call()
+		if !retryable(err) || attempt == 4 {
 			return err
 		}
 		timer := time.NewTimer(time.Duration(25<<attempt) * time.Millisecond)
@@ -379,6 +398,71 @@ func (b *Bot) stopAfterDetach(ctx context.Context, path string) error {
 		case <-timer.C:
 		}
 	}
+	return nil
+}
+
+// cmdReload restarts the session's pi process with its recorded spawn
+// configuration, preserving the session file, conversation and worktree. It is
+// how a thread picks up startup-loaded configuration, such as MCP servers
+// added or changed after pi started. It never forces a reload; a busy or
+// shared session is refused (DESIGN.md §5, §8).
+func (b *Bot) cmdReload(ctx context.Context, r request, _ string) error {
+	th, ok := b.tracked(*r.thread)
+	if !ok || th.snapshot().SessionPath == "" {
+		b.answer(ctx, r, "This thread has no session to reload yet.")
+		return nil
+	}
+	expected := th.snapshot().SessionPath
+	if !th.turnMu.TryLock() {
+		b.answer(ctx, r, "A turn is running here. Stop it with `/abort`, or wait for it to finish.")
+		return nil
+	}
+	th.sessionChanging.Store(true)
+	unlock := func() {
+		th.sessionChanging.Store(false)
+		th.turnMu.Unlock()
+	}
+	if th.busy() {
+		unlock()
+		b.answer(ctx, r, "A turn is running here. Stop it with `/abort`, or wait for it to finish.")
+		return nil
+	}
+	path := th.snapshot().SessionPath
+	if path == "" || path != expected {
+		unlock()
+		b.answer(ctx, r, "This thread's session changed while I was checking it. Try the command again.")
+		return nil
+	}
+	defer unlock()
+
+	ctx, cancel := context.WithTimeout(ctx, reloadTimeout)
+	defer cancel()
+	// gw_reload_session requires control and refuses attached clients. pi-chat
+	// issues it over its throwaway admin connection; release this thread's
+	// binding first, then let the gateway decide whether another client or active
+	// turn still makes a non-forced reload unsafe.
+	th.close(ctx)
+	th.update(func(row *store.ThreadRow) {
+		if row.SessionPath == path {
+			row.State = store.StateCold
+		}
+	})
+	if err := b.reloadAfterDetach(ctx, path); err != nil {
+		switch {
+		case isGone(err):
+			// The gateway has no live actor for the session: it may be hibernated
+			// or gone. Leave the row for the next message to reconcile.
+			b.answer(ctx, r, "Pi is not running for this session right now, or the session is no longer available. The next message will try to open it with the current configuration.")
+			return nil
+		case isReloadBusy(err):
+			b.answer(ctx, r, "I could not reload pi: a turn is running or another client is attached to this session. Wait for it or close that client, then try again.")
+			return nil
+		default:
+			return fmt.Errorf("reload the session: %w", err)
+		}
+	}
+	th.log.Info("reloaded the session's pi process", "path", path)
+	b.answer(ctx, r, "Reloaded pi. The session, its conversation, and its worktree are kept; the next message reopens it with current extensions and MCP tools.")
 	return nil
 }
 

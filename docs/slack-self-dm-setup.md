@@ -255,9 +255,11 @@ In the self-DM, in this order:
 3. **Reply once more inside that thread** — the same session continues; a new
    message at the top level would start a new one.
 4. **`/pi status`** — the session's state, and how close the warm cap is.
-5. Optional: **`/pi new`** retires the session and starts a fresh one;
-   inside that thread, **`@pi /resume`** restores one of its retired sessions. At a
-   conversation root, **`/pi resume`** offers outside sessions pi-chat can adopt.
+5. Optional: **`/pi reload`** restarts the session's pi process so it loads
+   current extensions and MCP tools; **`/pi new`** retires the session and starts a
+   fresh one; inside that thread, **`@pi /resume`** restores one of its retired
+   sessions. At a conversation root, **`/pi resume`** offers outside sessions pi-chat
+   can adopt.
 
 What you will *not* see: a notification, an unread badge, a spinner, or a button.
 That is the surface, not a fault.

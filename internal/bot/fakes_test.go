@@ -346,16 +346,20 @@ func (g *fakeGateway) LastAssistantText(context.Context, string) (string, error)
 
 func (g *fakeGateway) Status(context.Context) string { return g.status }
 
-// fakeLifecycle records the sessions the core asks the gateway to stop or
-// delete, and can be told to refuse — which is how the paths where either
-// operation must not happen are tested.
+// fakeLifecycle records the sessions the core asks the gateway to stop,
+// reload or delete, and can be told to refuse — which is how the paths where
+// an operation must not happen are tested.
 type fakeLifecycle struct {
-	mu         sync.Mutex
-	stopped    []string
-	deleted    []string
-	stopErrors []error
-	stopCalls  int
-	err        error
+	mu           sync.Mutex
+	stopped      []string
+	deleted      []string
+	reloaded     []string
+	stopErrors   []error
+	reloadErrors []error
+	stopCalls    int
+	reloadCalls  int
+	onReload     func(string)
+	err          error
 }
 
 func (l *fakeLifecycle) StopSession(_ context.Context, path string) error {
@@ -376,6 +380,26 @@ func (l *fakeLifecycle) StopSession(_ context.Context, path string) error {
 	return nil
 }
 
+func (l *fakeLifecycle) ReloadSession(_ context.Context, path string) error {
+	l.mu.Lock()
+	l.reloadCalls++
+	if len(l.reloadErrors) > 0 {
+		err := l.reloadErrors[0]
+		l.reloadErrors = l.reloadErrors[1:]
+		if err != nil {
+			l.mu.Unlock()
+			return err
+		}
+	}
+	l.reloaded = append(l.reloaded, path)
+	hook := l.onReload
+	l.mu.Unlock()
+	if hook != nil {
+		hook(path)
+	}
+	return nil
+}
+
 func (l *fakeLifecycle) DeleteSession(_ context.Context, path string) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -390,6 +414,12 @@ func (l *fakeLifecycle) failStopSequence(errs ...error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.stopErrors = append([]error(nil), errs...)
+}
+
+func (l *fakeLifecycle) failReloadSequence(errs ...error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.reloadErrors = append([]error(nil), errs...)
 }
 
 func (l *fakeLifecycle) stopCallCount() int {
@@ -410,6 +440,19 @@ func (l *fakeLifecycle) deletedSessions() []string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return append([]string(nil), l.deleted...)
+}
+
+// reloadedSessions returns the paths the core reloaded, in order.
+func (l *fakeLifecycle) reloadedSessions() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]string(nil), l.reloaded...)
+}
+
+func (l *fakeLifecycle) reloadCallCount() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.reloadCalls
 }
 
 // failDelete makes every later delete answer with err.

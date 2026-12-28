@@ -23,7 +23,7 @@ worktrees, `/pi help|status|resume`, pass-through commands, idle close and cold 
 The Slack app manifest enables Agent Sessions, including status and a stop button when the
 workspace allows the agent experience. Opt-in read-only chat-tools v1 is implemented and
 unit-tested, but has not yet been verified against a live Slack workspace. Phase 2 is
-underway: `/abort`, `/steer`, `/model`, `/stop`, and interactive approvals are implemented. Blocking
+underway: `/abort`, `/steer`, `/model`, `/reload`, `/stop`, and interactive approvals are implemented. Blocking
 `confirm`/`select` dialogs use buttons; `input`/`editor` dialogs use Slack modals.
 Interactive approval is the default; `behavior.approvals = "auto"` is the explicit opt-in for
 pi resolving dialogs itself. The flows are unit-tested; live Slack acceptance is pending. Warm-session eviction/queueing and streaming
@@ -122,9 +122,9 @@ inside message threads, which is why the two forms differ.
 
 > **What works today:** the mention forms and `/pi help`, `/pi status`, `/pi resume`,
 > `@pi /status`, `@pi /resume` for restoring a session retired in that thread, `/abort`,
-> `/steer [text]`, `/model [provider/model]`, `/stop`, `/delete` (with confirmation), and
-> pass-through of pi's own commands. Control commands are handled by pi-chat, never
-> forwarded as agent text.
+> `/steer [text]`, `/model [provider/model]`, `/reload`, `/stop`, `/delete` (with
+> confirmation), and pass-through of pi's own commands. Control commands are handled by
+> pi-chat, never forwarded as agent text.
 
 | Where | Form | Example |
 |---|---|---|
