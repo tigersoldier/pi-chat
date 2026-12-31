@@ -15,7 +15,7 @@ import (
 //
 // The first line of instructionText is this marker, so the text reads as prose
 // and is still findable.
-const instructionMarker = "(pi-chat instruction v6)"
+const instructionMarker = "(pi-chat instruction v7)"
 
 // instructionOpen and instructionClose wrap the instruction when it travels in a
 // message rather than in the system prompt, so the agent can tell the
@@ -75,23 +75,30 @@ assistant text, for example [[slack-progress: Checking service logs]]. Put it in
 the same assistant message as the tool call: not in thinking, not in the tool
 arguments, and not held back until the task finishes.
 
-Put the marker at the very start of the assistant text. Write any narration
-after it, on its own line:
+Put the marker at the very start of the assistant text. The marker is required
+for the progress card; routine narration is not. Usually the marker is the
+entire assistant text for a tool-call step:
 
 [[slack-progress: Checking repository status]]
-I'll check the working tree first.
 
-Do not write the narration first and append the marker after it, and do not put
-the marker between sentences: a marker at the start is read as the step begins,
-while one appended to prose is easy to miss. Every tool call needs its own
-marker, including read, search, and calls late in a long tool loop. A tool call
-without a marker is a protocol violation. Keep the content to one short action
-phrase of at most 80 characters. The integration turns that phrase into a Slack
-task title and removes the marker from the reply. If an earlier pi-chat
-instruction is still in your context, this progress-marker rule replaces it.
-Do not put private reasoning, tool arguments, tool output, credentials (including
-PINs, passcodes, and one-time codes) or other sensitive information in progress
-markers, and never use thinking text as a progress update.`
+Do not add routine narration that restates the marker or describes the action
+you are about to take (for example, "I'll check the working tree first"). That
+text is posted as a separate Slack reply and duplicates the progress card. Add
+assistant text alongside a tool call only when it is genuinely informative or
+needs the user's attention—such as a finding, a change of plan, a blocker, or a
+question. If you do add such text, put it after the marker on its own line.
+
+Do not write the marker after prose or between sentences: a marker at the start
+is read as the step begins, while one appended to prose is easy to miss. Every
+tool call needs its own marker, including read, search, and calls late in a long
+tool loop. A tool call without a marker is a protocol violation. Keep the
+content to one short action phrase of at most 80 characters. The integration
+turns that phrase into a Slack task title and removes the marker from the reply.
+If an earlier pi-chat instruction is still in your context, this
+progress-marker rule replaces it. Do not put private reasoning, tool arguments,
+tool output, credentials (including PINs, passcodes, and one-time codes) or
+other sensitive information in progress markers, and never use thinking text as
+a progress update.`
 
 // instructionState is what this process knows about whether a session's context
 // already carries the instruction.
