@@ -968,6 +968,7 @@ type turnState struct {
 	outboundFiles   []OutboundFile
 	outboundSources []string
 	outboundDir     string
+	outboundClosed  bool
 
 	// firstTextCh wakes the renderer as soon as user-visible text arrives, so
 	// it can create a reply without showing an empty message during thinking.

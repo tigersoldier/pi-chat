@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/tigersoldier/pi-chat/internal/chattools"
 	"github.com/tigersoldier/pi-chat/internal/config"
@@ -19,11 +20,15 @@ type outboundPlatform struct {
 	uploads [][]OutboundFile
 	threads []Thread
 	err     error
+	upload  func(context.Context, Thread, []OutboundFile) error
 }
 
-func (p *outboundPlatform) UploadOutboundFiles(_ context.Context, t Thread, files []OutboundFile) error {
+func (p *outboundPlatform) UploadOutboundFiles(ctx context.Context, t Thread, files []OutboundFile) error {
 	p.uploads = append(p.uploads, append([]OutboundFile(nil), files...))
 	p.threads = append(p.threads, t)
+	if p.upload != nil {
+		return p.upload(ctx, t, files)
+	}
 	return p.err
 }
 
@@ -191,16 +196,24 @@ func TestStageOutboundFileRejectsUnsafeOrUnavailablePaths(t *testing.T) {
 		}
 	})
 	t.Run("sensitive file", func(t *testing.T) {
-		b, _, _, th := outboundTestThread(t, nil)
-		row := th.snapshot()
-		th.cur.Store(newPromptTurnState())
-		if err := os.WriteFile(filepath.Join(row.ProjectDir, ".env"), []byte("secret"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		_, err := b.StageOutboundFile(context.Background(), sendBinding(row),
-			json.RawMessage(`{"path":".env"}`))
-		if code := outboundErrorCode(t, err); code != "sensitive_file" {
-			t.Fatalf("code = %q", code)
+		for _, rel := range []string{".env", ".envrc", "nested/.env.local", "id_rsa", "id_ecdsa", "nested/id_ed25519"} {
+			t.Run(rel, func(t *testing.T) {
+				b, _, _, th := outboundTestThread(t, nil)
+				row := th.snapshot()
+				th.cur.Store(newPromptTurnState())
+				path := filepath.Join(row.ProjectDir, rel)
+				if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte("secret"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				_, err := b.StageOutboundFile(context.Background(), sendBinding(row),
+					json.RawMessage(`{"path":`+mustJSON(rel)+`}`))
+				if code := outboundErrorCode(t, err); code != "sensitive_file" {
+					t.Fatalf("code = %q", code)
+				}
+			})
 		}
 	})
 	t.Run("directory", func(t *testing.T) {
@@ -317,6 +330,83 @@ func TestStageOutboundFileEnforcesLimitsAndDeduplicates(t *testing.T) {
 	})
 }
 
+func TestStageOutboundFileRejectsAfterTurnClosed(t *testing.T) {
+	b, _, _, th := outboundTestThread(t, nil)
+	row := th.snapshot()
+	if err := os.WriteFile(filepath.Join(row.ProjectDir, "a.txt"), []byte("a"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	turn := newPromptTurnState()
+	th.cur.Store(turn)
+	turn.discardOutbound()
+	_, err := b.StageOutboundFile(context.Background(), sendBinding(row), json.RawMessage(`{"path":"a.txt"}`))
+	if code := outboundErrorCode(t, err); code != "turn_finished" {
+		t.Fatalf("code = %q", code)
+	}
+}
+
+func TestFinishOutboundFilesPostsWarningAfterUploadDeadline(t *testing.T) {
+	oldTimeout, oldInterval := outboundUploadTimeout, outboundActivityInterval
+	outboundUploadTimeout = 20 * time.Millisecond
+	outboundActivityInterval = time.Millisecond
+	t.Cleanup(func() { outboundUploadTimeout, outboundActivityInterval = oldTimeout, oldInterval })
+
+	b, op, _, th := outboundTestThread(t, nil)
+	row := th.snapshot()
+	if err := os.WriteFile(filepath.Join(row.ProjectDir, "report.txt"), []byte("data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	turn := newPromptTurnState()
+	th.cur.Store(turn)
+	if _, err := b.StageOutboundFile(context.Background(), sendBinding(row),
+		json.RawMessage(`{"path":"report.txt"}`)); err != nil {
+		t.Fatal(err)
+	}
+	turn.mu.Lock()
+	turn.lastActivity = time.Now().Add(-time.Hour)
+	turn.mu.Unlock()
+	op.upload = func(ctx context.Context, _ Thread, _ []OutboundFile) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	if th.finishOutboundFiles(context.Background(), turn, "done") {
+		t.Fatal("expired upload reported success")
+	}
+	notices := op.postedNotices()
+	if len(notices) != 1 || !strings.Contains(notices[0].Text, "could not be sent") {
+		t.Fatalf("expired upload warning = %+v", notices)
+	}
+	turn.mu.Lock()
+	activity := turn.lastActivity
+	turn.mu.Unlock()
+	if time.Since(activity) > time.Minute {
+		t.Fatalf("upload did not refresh turn activity: %v", activity)
+	}
+}
+
+func TestNeededInstructionMentionsOutboundOnlyWithSendBinding(t *testing.T) {
+	b, _, st := newTestBotWith(t, func(cfg *config.Config) { cfg.OutboundFiles.Enabled = true })
+	th := testThread(t, b, st)
+	th.update(func(row *store.ThreadRow) {
+		row.SessionName = "adopted"
+		row.SessionPath = "/sessions/adopted.jsonl"
+	})
+	if got := th.neededInstruction(context.Background()); strings.Contains(got, "chat_send_file") {
+		t.Fatalf("instruction without send binding mentions outbound tool:\n%s", got)
+	}
+	if err := st.BindSessionToolBinding(context.Background(), store.SessionToolBinding{
+		SessionPath: "/sessions/adopted.jsonl", Provider: "slack", Surface: SurfaceApp,
+		WorkspaceID: "T1", ChannelID: "C1", ThreadTS: "1700000000.000100",
+		Capabilities: []string{"send_file"}, ExtensionVersion: chattools.ExtensionVersion,
+		State: store.ToolBindingActive,
+	}, false); err != nil {
+		t.Fatal(err)
+	}
+	if got := th.neededInstruction(context.Background()); !strings.Contains(got, "chat_send_file") {
+		t.Fatalf("instruction with send binding omitted outbound tool:\n%s", got)
+	}
+}
+
 func TestSweepOutboundRemovesOrphanedStaging(t *testing.T) {
 	b, _, _ := newTestBot(t)
 	root := filepath.Join(b.stateDir(), outboundStageDirName)
@@ -342,11 +432,13 @@ func TestPiArgsAddsExtensionForOutboundOnlyAppSurface(t *testing.T) {
 		cfg.OutboundFiles.Enabled = true
 	})
 	project := workspaceProject(t, b, "make a report")
-	if args := b.piArgs(project, SurfaceApp); countFlag(args, "--extension") != 1 {
-		t.Fatalf("app piArgs = %v, want the shared extension", args)
+	appArgs := b.piArgs(project, SurfaceApp)
+	if countFlag(appArgs, "--extension") != 1 || !strings.Contains(flagValue(t, appArgs, "--append-system-prompt"), "chat_send_file") {
+		t.Fatalf("app piArgs = %v, want extension and outbound instruction", appArgs)
 	}
-	if args := b.piArgs(project, SurfaceSelfDM); countFlag(args, "--extension") != 0 {
-		t.Fatalf("self-DM piArgs = %v, want no outbound extension", args)
+	selfArgs := b.piArgs(project, SurfaceSelfDM)
+	if countFlag(selfArgs, "--extension") != 0 || strings.Contains(flagValue(t, selfArgs, "--append-system-prompt"), "chat_send_file") {
+		t.Fatalf("self-DM piArgs = %v, want no outbound extension or instruction", selfArgs)
 	}
 }
 

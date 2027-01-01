@@ -21,13 +21,17 @@ import (
 )
 
 const (
-	outboundStageDirName  = "outbound"
-	outboundUploadTimeout = 2 * time.Minute
-	maxOutboundCaption    = 1000
-	maxOutboundPathBytes  = 4096
+	outboundStageDirName = "outbound"
+	maxOutboundCaption   = 1000
+	maxOutboundPathBytes = 4096
 )
 
-var errOutboundTooLarge = errors.New("outbound file exceeds its size limit")
+var (
+	outboundUploadTimeout    = 2 * time.Minute
+	outboundActivityInterval = 30 * time.Second
+	errOutboundTooLarge      = errors.New("outbound file exceeds its size limit")
+	errOutboundClosed        = errors.New("the turn is no longer accepting files")
+)
 
 func outboundErr(code, message string) error {
 	return &chattools.CallError{Code: code, Message: message}
@@ -129,6 +133,9 @@ func (b *Bot) StageOutboundFile(ctx context.Context, binding store.SessionToolBi
 
 	dir, err := st.ensureOutboundDir(b.stateDir())
 	if err != nil {
+		if errors.Is(err, errOutboundClosed) {
+			return chattools.ToolResult{}, outboundErr("turn_finished", "This turn is no longer accepting files.")
+		}
 		return chattools.ToolResult{}, outboundErr("staging_unavailable", "The turn's upload staging directory is unavailable.")
 	}
 	tmp, err := os.CreateTemp(dir, "upload-*")
@@ -164,8 +171,15 @@ func (b *Bot) StageOutboundFile(ctx context.Context, binding store.SessionToolBi
 		Caption:  caption,
 	}
 
+	if err := ctx.Err(); err != nil {
+		_ = os.Remove(tmpName)
+		return chattools.ToolResult{}, err
+	}
 	if err := st.commitOutbound(resolved, outbound, maxFiles, maxTurnBytes); err != nil {
 		_ = os.Remove(tmpName)
+		if errors.Is(err, errOutboundClosed) {
+			return chattools.ToolResult{}, outboundErr("turn_finished", "This turn is no longer accepting files.")
+		}
 		return chattools.ToolResult{}, err
 	}
 	return chattools.ToolResult{Text: fmt.Sprintf(
@@ -223,8 +237,9 @@ func outboundPathDenied(rel string) bool {
 		case ".git", ".ssh", ".gnupg", ".netrc":
 			return true
 		}
-		if lower == ".env" || strings.HasPrefix(lower, ".env.") ||
-			strings.HasPrefix(lower, "id_rsa") || strings.HasPrefix(lower, "id_ed25519") {
+		if strings.HasPrefix(lower, ".env") ||
+			strings.HasPrefix(lower, "id_rsa") || strings.HasPrefix(lower, "id_ed25519") ||
+			strings.HasPrefix(lower, "id_ecdsa") || strings.HasPrefix(lower, "id_dsa") {
 			return true
 		}
 	}
@@ -293,6 +308,9 @@ func copyOutbound(ctx context.Context, dst io.Writer, src io.Reader, maxBytes in
 func (s *turnState) ensureOutboundDir(stateDir string) (string, error) {
 	s.outboundMu.Lock()
 	defer s.outboundMu.Unlock()
+	if s.outboundClosed {
+		return "", errOutboundClosed
+	}
 	if s.outboundDir != "" {
 		return s.outboundDir, nil
 	}
@@ -311,6 +329,9 @@ func (s *turnState) ensureOutboundDir(stateDir string) (string, error) {
 func (s *turnState) commitOutbound(source string, file OutboundFile, maxFiles int, maxTurnBytes int64) error {
 	s.outboundMu.Lock()
 	defer s.outboundMu.Unlock()
+	if s.outboundClosed {
+		return errOutboundClosed
+	}
 	existing := -1
 	for i, src := range s.outboundSources {
 		if src == source {
@@ -353,8 +374,16 @@ func (s *turnState) stagedOutboundFiles() []OutboundFile {
 	return append([]OutboundFile(nil), s.outboundFiles...)
 }
 
+func (s *turnState) takeOutboundFiles() []OutboundFile {
+	s.outboundMu.Lock()
+	defer s.outboundMu.Unlock()
+	s.outboundClosed = true
+	return append([]OutboundFile(nil), s.outboundFiles...)
+}
+
 func (s *turnState) discardOutbound() {
 	s.outboundMu.Lock()
+	s.outboundClosed = true
 	dir := s.outboundDir
 	s.outboundDir = ""
 	s.outboundFiles = nil
@@ -369,12 +398,14 @@ func (s *turnState) discardOutbound() {
 // delivered, then removes the staging directory. It returns false when an
 // upload failed after reporting a visible warning.
 func (th *thread) finishOutboundFiles(ctx context.Context, st *turnState, final string) bool {
-	files := st.stagedOutboundFiles()
+	files := st.takeOutboundFiles()
 	if len(files) == 0 {
 		st.discardOutbound()
 		return true
 	}
 	defer st.discardOutbound()
+	noticeCtx, noticeCancel := context.WithTimeout(context.WithoutCancel(ctx), renderTerminalTimeout)
+	defer noticeCancel()
 	if strings.TrimSpace(final) == "" && strings.TrimSpace(files[0].Caption) == "" {
 		names := make([]string, 0, len(files))
 		for _, file := range files {
@@ -385,15 +416,34 @@ func (th *thread) finishOutboundFiles(ctx context.Context, st *turnState, final 
 	uploader, ok := th.b.plat.(OutboundUploader)
 	if !ok {
 		th.log.Warn("the chat surface cannot upload outbound files", "thread", th.key, "files", len(files))
-		th.b.reply(ctx, Notice{Thread: &th.t, Channel: th.t.Channel,
+		th.b.reply(noticeCtx, Notice{Thread: &th.t, Channel: th.t.Channel,
 			Text: "Files could not be sent: this chat surface cannot upload files."})
 		return false
 	}
 	uploadCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), outboundUploadTimeout)
 	defer cancel()
-	if err := uploader.UploadOutboundFiles(uploadCtx, th.t, files); err != nil {
+	st.noteActivity()
+	stopActivity := make(chan struct{})
+	activityDone := make(chan struct{})
+	go func() {
+		defer close(activityDone)
+		ticker := time.NewTicker(outboundActivityInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				st.noteActivity()
+			case <-stopActivity:
+				return
+			}
+		}
+	}()
+	err := uploader.UploadOutboundFiles(uploadCtx, th.t, files)
+	close(stopActivity)
+	<-activityDone
+	if err != nil {
 		th.log.Warn("cannot upload outbound files to chat", "thread", th.key, "files", len(files), "error", err)
-		th.b.reply(uploadCtx, Notice{Thread: &th.t, Channel: th.t.Channel,
+		th.b.reply(noticeCtx, Notice{Thread: &th.t, Channel: th.t.Channel,
 			Text: "Some files could not be sent to Slack: " + PublicMessage(err)})
 		return false
 	}

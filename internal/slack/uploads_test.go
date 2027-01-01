@@ -156,6 +156,31 @@ func TestUploadOutboundFilesReportsUploadHTTPFailure(t *testing.T) {
 	}
 }
 
+func TestUploadOutboundFilesRefusesUploadRedirect(t *testing.T) {
+	path := stagedUploadFile(t, "data")
+	var uploads, completes int
+	api := uploadAPI(t, func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/api/files.getUploadURLExternal":
+			return imageResponse(200, []byte(`{"ok":true,"upload_url":"https://files.slack.com/upload/v1/abc","file_id":"F1"}`)), nil
+		case "/upload/v1/abc":
+			uploads++
+			resp := imageResponse(302, nil)
+			resp.Header.Set("Location", "https://files.slack.com/upload/v1/other")
+			return resp, nil
+		case "/api/files.completeUploadExternal":
+			completes++
+		}
+		return imageResponse(200, []byte(`{"ok":true}`)), nil
+	})
+	err := api.UploadFiles(context.Background(), "C1", "1.2", []bot.OutboundFile{{
+		Path: path, Name: "a.txt", Size: 4,
+	}})
+	if err == nil || !strings.Contains(err.Error(), "redirect") || uploads != 1 || completes != 0 {
+		t.Fatalf("redirect handling: err=%v uploads=%d completes=%d", err, uploads, completes)
+	}
+}
+
 func TestSlackUploadURLRestrictsSchemesHostsAndPorts(t *testing.T) {
 	for _, raw := range []string{
 		"http://files.slack.com/upload", "https://files.slack.com.evil.example/upload",

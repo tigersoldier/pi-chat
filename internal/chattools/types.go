@@ -1,5 +1,7 @@
-// Package chattools brokers read-only chat-platform tool calls from the Pi
-// extension to pi-chat's durable session bindings and platform adapters.
+// Package chattools brokers chat-platform tool calls from the Pi extension to
+// pi-chat's durable session bindings and platform adapters. Read tools are
+// allowlisted Slack reads; the separately authorized send_file tool stages a
+// workspace file for the active turn without giving the extension credentials.
 package chattools
 
 import (
@@ -31,8 +33,9 @@ type ProviderKey struct {
 }
 
 // Provider executes one allowlisted read operation against the bound app
-// installation. Implementations must validate platform references and return
-// sanitized, bounded text without logging its contents.
+// installation. Outbound file staging uses OutboundStager instead.
+// Implementations must validate platform references and return sanitized,
+// bounded text without logging its contents.
 type Provider interface {
 	Call(ctx context.Context, binding store.SessionToolBinding, tool string, arguments json.RawMessage) (ToolResult, error)
 }

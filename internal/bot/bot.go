@@ -988,7 +988,7 @@ func (b *Bot) piArgs(project workspace.Project, surface string) []string {
 		args = chattools.AppendExtension(args, b.cfg.ChatTools.ExtensionPath)
 	}
 	args = append(args, b.work.PiArgs(project)...)
-	return appendSystemPrompt(args, instructionText)
+	return appendSystemPrompt(args, instructionFor(slices.Contains(b.sessionToolCapabilities(surface), "send_file")))
 }
 
 // sessionToolsEnabled reports whether a session on this surface needs the

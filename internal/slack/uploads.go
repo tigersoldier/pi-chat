@@ -13,6 +13,8 @@ import (
 	"github.com/tigersoldier/pi-chat/internal/bot"
 )
 
+var errUploadRedirect = errors.New("Slack file upload redirects are not allowed")
+
 // UploadOutboundFiles implements bot.OutboundUploader for the installed-app
 // surface. The bot token carries files:write; no other surface implements this
 // yet.
@@ -110,16 +112,18 @@ func (a *API) uploadFileBytes(ctx context.Context, rawURL, path string, size int
 
 	// Never send the bot token or session cookie to the external upload URL.
 	// Clear the Web API timeout so the request context governs a large file.
+	// A redirected POST cannot replay this file body safely, so refuse redirects
+	// outright instead of letting net/http turn it into a bodyless GET.
 	client := *a.http
 	client.Timeout = 0
-	client.CheckRedirect = func(next *http.Request, via []*http.Request) error {
-		if len(via) >= 3 || !slackUploadURL(next.URL) {
-			return errors.New("untrusted upload redirect")
-		}
-		return nil
+	client.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return errUploadRedirect
 	}
 	resp, err := client.Do(req)
 	if err != nil {
+		if errors.Is(err, errUploadRedirect) {
+			return errUploadRedirect
+		}
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}

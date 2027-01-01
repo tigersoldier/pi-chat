@@ -466,6 +466,29 @@ func TestBrokerDeniesSendFileWithoutCapabilityOrStager(t *testing.T) {
 	}
 }
 
+func TestBrokerDeniesSendFileWhenStagerIsAbsent(t *testing.T) {
+	st, socket := outboundBroker(t, nil)
+	session := filepath.Join(t.TempDir(), "outbound-off.jsonl")
+	if err := st.BindSessionToolBinding(t.Context(), store.SessionToolBinding{
+		SessionPath: session, Provider: "slack", Surface: "app", WorkspaceID: "T1",
+		ChannelID: "C1", ThreadTS: "1700000000.000100",
+		Capabilities: []string{"send_file"}, ExtensionVersion: ExtensionVersion,
+		State: store.ToolBindingActive,
+	}, false); err != nil {
+		t.Fatal(err)
+	}
+	request := `{"version":1,"sessionPath":"` + session + `","callId":"call-1","tool":"chat_send_file","arguments":{"path":"a.txt"}}`
+	_, data := brokerRequest(t, socket, request)
+	var got response
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.OK || got.Error == nil || got.Error.Code != "unsupported_tool" ||
+		!strings.Contains(got.Error.Message, "not enabled") {
+		t.Fatalf("response = %+v", got)
+	}
+}
+
 func TestRateLimiterEnforcesSessionAndAppWindows(t *testing.T) {
 	app := ProviderKey{Provider: "slack", Surface: "app", WorkspaceID: "T1"}
 	now := time.Now()
