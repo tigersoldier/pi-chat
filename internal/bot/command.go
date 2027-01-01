@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -893,6 +894,80 @@ func (b *Bot) sessionCommands(ctx context.Context, r request) ([]gwclient.Comman
 	return commands, len(commands) > 0
 }
 
+// sessionStats is the subset of pi's get_session_stats response the thread
+// status displays. Cost is the total billed across the session; context usage
+// is pi's current context-window estimate. Pi omits contextUsage when no model
+// or context window is known, and reports null tokens/percent right after
+// compaction until a fresh response supplies usage.
+type sessionStats struct {
+	Cost         float64       `json:"cost"`
+	ContextUsage *contextUsage `json:"contextUsage"`
+}
+
+type contextUsage struct {
+	Tokens        *int64   `json:"tokens"`
+	ContextWindow int64    `json:"contextWindow"`
+	Percent       *float64 `json:"percent"`
+}
+
+// readSessionStats fetches the session's statistics over a live thread
+// connection. get_session_stats is read-only and does not touch gwclient's
+// turn latch, unlike get_state.
+func readSessionStats(ctx context.Context, client *gwclient.Client) (sessionStats, error) {
+	resp, err := client.GetSessionStats(ctx)
+	if err != nil {
+		return sessionStats{}, err
+	}
+	var stats sessionStats
+	if err := resp.Decode(&stats); err != nil {
+		return sessionStats{}, err
+	}
+	return stats, nil
+}
+
+// sessionStatsLines renders the cost and context usage lines of @pi /status.
+func sessionStatsLines(stats sessionStats) []string {
+	lines := []string{fmt.Sprintf("cost: $%.3f", stats.Cost)}
+	usage := stats.ContextUsage
+	switch {
+	case usage == nil || usage.ContextWindow <= 0:
+		lines = append(lines, "context: unavailable")
+	case usage.Tokens == nil || usage.Percent == nil:
+		lines = append(lines, "context: unknown / "+formatTokenCount(usage.ContextWindow)+" tokens")
+	default:
+		lines = append(lines, fmt.Sprintf("context: %s / %s tokens (%.1f%%)",
+			formatTokenCount(*usage.Tokens), formatTokenCount(usage.ContextWindow), *usage.Percent))
+	}
+	return lines
+}
+
+// formatTokenCount renders a token count with thousands separators: a status
+// message benefits from the exact context size more than a compact k/M value.
+func formatTokenCount(n int64) string {
+	sign := ""
+	if n < 0 {
+		sign = "-"
+		n = -n
+	}
+	digits := strconv.FormatInt(n, 10)
+	if len(digits) <= 3 {
+		return sign + digits
+	}
+	var b strings.Builder
+	b.Grow(len(sign) + len(digits) + len(digits)/3)
+	b.WriteString(sign)
+	first := len(digits) % 3
+	if first == 0 {
+		first = 3
+	}
+	b.WriteString(digits[:first])
+	for i := first; i < len(digits); i += 3 {
+		b.WriteByte(',')
+		b.WriteString(digits[i : i+3])
+	}
+	return b.String()
+}
+
 // statusThread answers @pi /status: what this thread's session is.
 func (b *Bot) statusThread(ctx context.Context, r request) error {
 	th, ok := b.tracked(*r.thread)
@@ -927,6 +1002,13 @@ func (b *Bot) statusThread(ctx context.Context, r request) error {
 				state.Model.Provider, state.Model.ID, state.ThinkingLevel))
 		} else {
 			b.log.Debug("cannot read the session state", "thread", r.key(), "error", err)
+		}
+		// get_session_stats is plain observe traffic and is safe during a
+		// running turn, so cost and context stay available then too.
+		if stats, err := readSessionStats(ctx, client); err == nil {
+			lines = append(lines, sessionStatsLines(stats)...)
+		} else {
+			b.log.Debug("cannot read the session statistics", "thread", r.key(), "error", err)
 		}
 	}
 	lines = append(lines, "last active: "+humanSince(row.LastActive))
