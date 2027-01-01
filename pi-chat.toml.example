@@ -65,6 +65,16 @@ timeout_seconds  = 15
 max_messages     = 50
 max_result_bytes = 16384
 
+[outbound_files]
+# Opt-in tool for sending files the agent creates in the session back to Slack.
+# Uses the chat-tools extension and broker paths above; enabling this or
+# chat_tools requires a gateway with durable spawn_config support. The Slack
+# app needs the files:write scope. Existing sessions need /new to gain the tool.
+enabled     = false
+max_files   = 5     # files staged per turn
+max_file_mib = 25   # per-file staging limit
+max_turn_mib = 100  # total staged file bytes per turn
+
 [attachments]
 # Non-image Slack uploads are saved under the session's state directory and
 # shown to the agent as local file paths. Images keep their own native prompt

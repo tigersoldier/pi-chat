@@ -225,6 +225,19 @@ func (m *MultiPlatform) OpenAttachment(ctx context.Context, channel string, file
 	return reader.OpenAttachment(ctx, channel, file)
 }
 
+// UploadOutboundFiles uploads files through the surface that owns the thread.
+func (m *MultiPlatform) UploadOutboundFiles(ctx context.Context, t bot.Thread, files []bot.OutboundFile) error {
+	platform, err := m.forChannel(t.Channel)
+	if err != nil {
+		return err
+	}
+	uploader, ok := platform.(bot.OutboundUploader)
+	if !ok {
+		return fmt.Errorf("slack: surface for channel %s cannot upload files", t.Channel)
+	}
+	return uploader.UploadOutboundFiles(ctx, t, files)
+}
+
 // Optional reporting and observation capabilities below are claimed by the mux
 // on behalf of the surfaces, because the core asks the platform it holds and
 // cannot ask per thread (DESIGN.md §12). A surface that does not implement one

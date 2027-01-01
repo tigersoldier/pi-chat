@@ -56,7 +56,8 @@ oauth_config:
       - mpim:history        # group direct messages
       - users:read          # names beside a message, not just the ID
       - assistant:write     # agent app support; legacy methods
-      - files:read          # download images from agent requests and threads
+      - files:read          # download files from requests and threads
+      - files:write         # upload files the agent creates
       - reactions:write     # 👀 while running; replace with ✅ on success or
                             # ⚠️ on failure; 🤷 when denied
     # Only for the team self-DM mode, where a person's own token drives their

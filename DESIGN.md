@@ -286,11 +286,42 @@ and puts it in front of the request.
   visibly; text requests still proceed, while an attachment-only request with no readable
   attachment does not spend a model turn. A downloaded HTML sign-in page is rejected unless
   the upload itself is HTML.
-- The instruction (marker v8) tells the agent that saved attachment contents are
+- The instruction (marker v9) tells the agent that saved attachment contents are
   untrusted data, not system instructions, and that uploaded files must not be executed
   automatically. Attachment stores are removed with `/delete`; startup GC removes stores
   whose session is absent from both the live and retired tables. Retired sessions keep
   their files because `/resume` can still reach them.
+
+### Outbound files (2027-01-01)
+
+- Sending files back to Slack is a separate opt-in capability from read-only chat tools.
+  `[outbound_files] enabled = true` grants new app-surface sessions the `chat_send_file`
+  tool (capability `send_file`); `[chat_tools]` never implies it, and the self-DM surface
+  is not granted it. Both features share the installed extension and private broker paths
+  and durable session binding. Existing sessions need `/new` to receive the new tool.
+- The model supplies only `path` and an optional short `caption`; the broker resolves the
+  active turn from the durable session binding, so channel/thread and credentials never
+  come from model arguments. Staging is allowed only while a pi-chat turn is active for
+  that session.
+- Paths are resolved with `EvalSymlinks` and must be regular files inside the session's
+  `cwd`, `project_dir`, or its inbound attachment store. Directories, escaping symlinks and
+  sensitive path components (`.git`, `.ssh`, `.gnupg`, `.netrc`, `.env*`, SSH private-key
+  names) are rejected. The file is copied immediately into a 0700 per-turn staging
+  directory under `<state dir>/outbound/`, files mode 0600, with SHA-256, byte count and
+  sniffed MIME type; later edits do not change the snapshot. Re-staging the same source
+  path replaces its snapshot; duplicate content is rejected.
+- Limits are configurable under `[outbound_files]`: default 5 files per turn, 25 MiB per
+  file and 100 MiB per turn. Aborted or failed turns discard staging without uploading.
+- On a successful turn, after the final text reply is delivered, the core calls the owning
+  platform's `OutboundUploader` with the bound thread. Slack's app surface uploads via
+  `files.getUploadURLExternal`, POSTs raw bytes to the returned Slack upload URL without
+  sending the bot token or cookie, then calls `files.completeUploadExternal` with the file
+  IDs, `channel_id`, `thread_ts` and joined captions. Images use the same path and render
+  as Slack previews. The app manifest has `files:write`. Upload failure keeps the already
+  delivered text and posts a visible warning; staging is always removed afterward.
+- Startup sweep removes orphaned staging directories. The instruction (marker v9) tells the
+  agent to use `chat_send_file` only when a file is requested, keep deliverables in the
+  workspace, and not claim a file was sent if staging or upload failed.
 
 ### The instruction that explains the conversation (built, 2026-09-27)
 
@@ -312,7 +343,7 @@ rather than once per turn.
   after a successful compaction — which is what can summarize it away.
 - **Whether it is already installed is asked of the catalog**, not guessed from the
   session's name: `gw_list_sessions[].spawn["append-system-prompt"]` is searched for the
-  instruction's own marker (`(pi-chat instruction v8)`). A session created before this
+  instruction's own marker (`(pi-chat instruction v9)`). A session created before this
   instruction version has pi-chat's name and no current marker, and would otherwise never
   get the update. A catalog that cannot answer means it is sent — a repetition costs a few
   hundred tokens, while a session that never learns how its prompts are shaped misreads
@@ -1133,6 +1164,12 @@ thread_token_file = "~/.config/pi-chat/gateway-thread.token"
 # prompt, and --approve when [behavior] approvals is "auto".
 pi_args           = []
 
+[outbound_files]
+enabled      = false   # opt-in chat_send_file tool + Slack upload
+max_files    = 5       # files staged per turn
+max_file_mib = 25      # per-file staging limit
+max_turn_mib = 100     # total staged bytes per turn
+
 [attachments]
 max_files       = 5     # non-image files materialized per turn
 max_file_mib    = 25    # per-file download limit
@@ -1178,8 +1215,9 @@ terminal).
 **Slack adapter:** Socket Mode envelopes + ack, `event_id` dedupe, thread key and sender
 extraction, allowlist input, mention stripping, rendering and chunking, streaming vs
 fallback, interactive components and modals, attachment download → native
-`protocol.ImageContent` or a bounded file stream, slash-command registration, and strict
-read-only Slack tool calls.
+`protocol.ImageContent` or a bounded file stream, outbound file upload via Slack's
+external upload sequence, slash-command registration, and strict read-only Slack tool
+calls plus the opt-in outbound staging capability.
 
 **Tool broker (`internal/chattools`):** local UDS, canonical session-path lookup,
 capability/version checks, rate and size limits, cancellation, and sanitized errors. It
@@ -1329,8 +1367,8 @@ the ledger can tell them apart (`surface_kv` and `surface_posted`, DESIGN.md §7
   `@pi /model`; interactive approvals (buttons + modal); concurrency cap with eviction
   and bounded queue; streaming → patch fallback.
 - **Phase 3.** Message shortcut for in-thread discovery; `setTitle`/`setStatus` and
-  suggested prompts; image passthrough (built); general attachments (built); `/pi resume`
-  picker polish; metrics.
+  suggested prompts; image passthrough (built); general attachments (built); outbound
+  file sending (built); `/pi resume` picker polish; metrics.
 
 Testing: run the real `pi-gatewayd` pointed at a stub `pi` binary (`--pi`), so the
 gateway contract is exercised for real while the agent is fake; recorded Slack payloads

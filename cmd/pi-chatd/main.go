@@ -123,8 +123,14 @@ func run(cfg *config.Config) error {
 	if err != nil {
 		return err
 	}
-	if cfg.ChatTools.Enabled {
-		broker, err := startChatTools(ctx, cfg, log, st, sl)
+	core := bot.New(cfg, log, sl.mux, st, version)
+	defer core.Close()
+	if cfg.SessionToolsEnabled() {
+		var stager chattools.OutboundStager
+		if cfg.OutboundFiles.Enabled {
+			stager = core
+		}
+		broker, err := startChatTools(ctx, cfg, log, st, sl, stager)
 		if err != nil {
 			return err
 		}
@@ -136,9 +142,6 @@ func run(cfg *config.Config) error {
 			}
 		}()
 	}
-
-	core := bot.New(cfg, log, sl.mux, st, version)
-	defer core.Close()
 	// Finalize any Slack progress handles left by a prior process before
 	// Socket Mode or the self-DM poller can start a new turn in that thread.
 	core.RecoverProgress(ctx)
@@ -158,6 +161,11 @@ func run(cfg *config.Config) error {
 		log.Warn("the attachment store sweep reported problems", "error", err)
 	} else if len(removed) > 0 {
 		log.Info("swept orphaned attachment stores", "count", len(removed))
+	}
+	if removed, err := core.SweepOutbound(ctx); err != nil {
+		log.Warn("the outbound staging sweep reported problems", "error", err)
+	} else if len(removed) > 0 {
+		log.Info("swept orphaned outbound staging directories", "count", len(removed))
 	}
 
 	loops := make([]ingress, 0, 2)
@@ -292,34 +300,42 @@ func startSurfaces(ctx context.Context, cfg *config.Config, log *slog.Logger, st
 
 // startChatTools installs the versioned extension and starts the private local
 // broker. Surface-specific providers retain their own authenticated API client.
-func startChatTools(ctx context.Context, cfg *config.Config, log *slog.Logger, st *store.Store, sl *surfaces) (*chattools.Broker, error) {
+func startChatTools(ctx context.Context, cfg *config.Config, log *slog.Logger, st *store.Store, sl *surfaces, outbound chattools.OutboundStager) (*chattools.Broker, error) {
+	if cfg.OutboundFiles.Enabled && sl.app == nil {
+		return nil, errors.New("outbound files require the Slack app surface")
+	}
 	if err := requireGatewaySpawnConfig(ctx, cfg, log); err != nil {
 		return nil, err
 	}
-	if err := chattools.InstallExtension(cfg.ChatTools.ExtensionPath, cfg.ChatTools.SocketPath); err != nil {
+	if err := chattools.InstallExtension(cfg.ChatTools.ExtensionPath, cfg.ChatTools.SocketPath, chattools.ExtensionOptions{
+		ReadTools: cfg.ChatTools.Enabled,
+		SendFile:  cfg.OutboundFiles.Enabled,
+	}); err != nil {
 		return nil, err
 	}
 	providers := make(map[chattools.ProviderKey]chattools.Provider)
-	channels := cfg.Slack.Access.AllowedChannels
-	if sl.app != nil {
-		provider, err := slack.NewChatToolProvider(sl.app.api, bot.SurfaceApp, sl.app.identity.TeamID, sl.app.identity.URL,
-			channels, cfg.ChatTools.MaxMessages, cfg.ChatTools.MaxResultBytes)
-		if err != nil {
-			return nil, fmt.Errorf("chat-tools app provider: %w", err)
+	if cfg.ChatTools.Enabled {
+		channels := cfg.Slack.Access.AllowedChannels
+		if sl.app != nil {
+			provider, err := slack.NewChatToolProvider(sl.app.api, bot.SurfaceApp, sl.app.identity.TeamID, sl.app.identity.URL,
+				channels, cfg.ChatTools.MaxMessages, cfg.ChatTools.MaxResultBytes)
+			if err != nil {
+				return nil, fmt.Errorf("chat-tools app provider: %w", err)
+			}
+			key := chattools.ProviderKey{Provider: "slack", Surface: bot.SurfaceApp, WorkspaceID: sl.app.identity.TeamID}
+			providers[key] = provider
 		}
-		key := chattools.ProviderKey{Provider: "slack", Surface: bot.SurfaceApp, WorkspaceID: sl.app.identity.TeamID}
-		providers[key] = provider
-	}
-	if sl.selfdm != nil {
-		identity := sl.selfdm.Identity()
-		if sl.selfdmChatProvider == nil {
-			return nil, errors.New("chat-tools self-DM provider was not validated during surface startup")
+		if sl.selfdm != nil {
+			identity := sl.selfdm.Identity()
+			if sl.selfdmChatProvider == nil {
+				return nil, errors.New("chat-tools self-DM provider was not validated during surface startup")
+			}
+			key := chattools.ProviderKey{Provider: "slack", Surface: bot.SurfaceSelfDM, WorkspaceID: identity.TeamID}
+			providers[key] = sl.selfdmChatProvider
 		}
-		key := chattools.ProviderKey{Provider: "slack", Surface: bot.SurfaceSelfDM, WorkspaceID: identity.TeamID}
-		providers[key] = sl.selfdmChatProvider
-	}
-	if len(providers) == 0 {
-		return nil, errors.New("chat tools require at least one authenticated Slack surface")
+		if len(providers) == 0 {
+			return nil, errors.New("chat tools require at least one authenticated Slack surface")
+		}
 	}
 	broker, err := chattools.Listen(chattools.BrokerConfig{
 		SocketPath:     cfg.ChatTools.SocketPath,
@@ -327,6 +343,7 @@ func startChatTools(ctx context.Context, cfg *config.Config, log *slog.Logger, s
 		MaxResultBytes: cfg.ChatTools.MaxResultBytes,
 		Store:          st,
 		Providers:      providers,
+		Outbound:       outbound,
 		Logger:         log,
 	})
 	if err != nil {

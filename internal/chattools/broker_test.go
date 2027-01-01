@@ -371,6 +371,101 @@ func TestBrokerReturnsBoundedTimeoutAndPropagatesCancellation(t *testing.T) {
 	})
 }
 
+type recordingStager struct {
+	calls   int
+	binding store.SessionToolBinding
+	args    json.RawMessage
+	text    string
+	err     error
+}
+
+func (s *recordingStager) StageOutboundFile(_ context.Context, binding store.SessionToolBinding, args json.RawMessage) (ToolResult, error) {
+	s.calls++
+	s.binding = binding
+	s.args = append(json.RawMessage(nil), args...)
+	if s.err != nil {
+		return ToolResult{}, s.err
+	}
+	return ToolResult{Text: s.text}, nil
+}
+
+func outboundBroker(t *testing.T, stager OutboundStager) (*store.Store, string) {
+	t.Helper()
+	st, _ := storeTestStore(t)
+	socket := filepath.Join(t.TempDir(), "run", "chat-tools.sock")
+	b, err := Listen(BrokerConfig{
+		SocketPath: socket,
+		Timeout:    time.Second,
+		Store:      st,
+		Outbound:   stager,
+		Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		if err := b.Close(ctx); err != nil {
+			t.Errorf("Close: %v", err)
+		}
+	})
+	return st, socket
+}
+
+func TestBrokerRoutesSendFileToTheOutboundStager(t *testing.T) {
+	stager := &recordingStager{text: "Staged report.pdf"}
+	st, socket := outboundBroker(t, stager)
+	session := filepath.Join(t.TempDir(), "session.jsonl")
+	if err := st.BindSessionToolBinding(t.Context(), store.SessionToolBinding{
+		SessionPath: session, Provider: "slack", Surface: "app", WorkspaceID: "T1",
+		ChannelID: "C1", ThreadTS: "1700000000.000100",
+		Capabilities: []string{"send_file"}, ExtensionVersion: ExtensionVersion,
+		State: store.ToolBindingActive,
+	}, false); err != nil {
+		t.Fatal(err)
+	}
+	args := `{"path":"report.pdf","caption":"Here it is"}`
+	request := `{"version":1,"sessionPath":"` + session + `","callId":"call-1","tool":"chat_send_file","arguments":` + args + `}`
+	resp, data := brokerRequest(t, socket, request)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d: %s", resp.StatusCode, data)
+	}
+	var got response
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatal(err)
+	}
+	if !got.OK || len(got.Content) != 1 || got.Content[0].Text != "Staged report.pdf" {
+		t.Fatalf("response = %+v", got)
+	}
+	if stager.calls != 1 || stager.binding.SessionPath != session || string(stager.args) != args {
+		t.Fatalf("stager call = %d binding=%+v args=%s", stager.calls, stager.binding, stager.args)
+	}
+}
+
+func TestBrokerDeniesSendFileWithoutCapabilityOrStager(t *testing.T) {
+	stager := &recordingStager{text: "unused"}
+	st, socket := outboundBroker(t, stager)
+	session := filepath.Join(t.TempDir(), "readonly.jsonl")
+	if err := st.BindSessionToolBinding(t.Context(), store.SessionToolBinding{
+		SessionPath: session, Provider: "slack", Surface: "app", WorkspaceID: "T1",
+		ChannelID: "C1", ThreadTS: "1700000000.000100",
+		Capabilities: []string{"read_thread"}, ExtensionVersion: ExtensionVersion,
+		State: store.ToolBindingActive,
+	}, false); err != nil {
+		t.Fatal(err)
+	}
+	request := `{"version":1,"sessionPath":"` + session + `","callId":"call-1","tool":"chat_send_file","arguments":{"path":"a.txt"}}`
+	_, data := brokerRequest(t, socket, request)
+	var got response
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.OK || got.Error == nil || got.Error.Code != "unsupported_tool" || stager.calls != 0 {
+		t.Fatalf("response = %+v, stager calls = %d", got, stager.calls)
+	}
+}
+
 func TestRateLimiterEnforcesSessionAndAppWindows(t *testing.T) {
 	app := ProviderKey{Provider: "slack", Surface: "app", WorkspaceID: "T1"}
 	now := time.Now()

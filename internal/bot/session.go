@@ -463,7 +463,7 @@ func (th *thread) bind(ctx context.Context, prompt string, create bool) (*gwclie
 		}
 		return nil, fmt.Errorf("bind session %s: %w", path, err)
 	}
-	if th.b.cfg.ChatTools.Enabled {
+	if th.b.sessionToolsEnabled(th.t.SurfaceName()) {
 		if err := th.verifyActiveChatTools(ctx, client, path); err != nil {
 			_ = client.Close()
 			if isGone(err) {
@@ -573,7 +573,7 @@ func (th *thread) create(ctx context.Context, prompt string) error {
 	if ref == nil || ref.Path == "" {
 		return errors.New("the daemon created a session without a path")
 	}
-	if th.b.cfg.ChatTools.Enabled {
+	if th.b.sessionToolsEnabled(th.t.SurfaceName()) {
 		if err := th.verifyRecordedChatToolsSpawn(ctx, ref.Path); err != nil {
 			return err
 		}
@@ -617,7 +617,7 @@ func (th *thread) reconcilePendingCreate(ctx context.Context, attemptDir string)
 		found = &rows[i]
 	}
 	if found != nil {
-		if th.b.cfg.ChatTools.Enabled {
+		if th.b.sessionToolsEnabled(th.t.SurfaceName()) {
 			if err := verifyChatToolsSpawnRecord(rows, found.Path, th.b.cfg.ChatTools.ExtensionPath); err != nil {
 				return fmt.Errorf("verify the previous session's durable chat-tools configuration: %w", err)
 			}
@@ -744,7 +744,7 @@ func (th *thread) recordCreatedSession(ctx context.Context, name, path, id, cwd,
 	row.Cwd, row.ProjectDir = cwd, projectDir
 	row.State = store.StateCold
 	row.Surface = th.t.SurfaceName()
-	if th.b.cfg.ChatTools.Enabled {
+	if caps := th.b.sessionToolCapabilities(th.t.SurfaceName()); len(caps) > 0 {
 		binding := store.SessionToolBinding{
 			SessionPath:      path,
 			Provider:         "slack",
@@ -752,7 +752,7 @@ func (th *thread) recordCreatedSession(ctx context.Context, name, path, id, cwd,
 			WorkspaceID:      th.t.Workspace,
 			ChannelID:        th.t.Channel,
 			ThreadTS:         th.t.ThreadTS,
-			Capabilities:     []string{"read_thread", "read_message", "read_user"},
+			Capabilities:     caps,
 			ExtensionVersion: chattools.ExtensionVersion,
 			State:            store.ToolBindingActive,
 			CreatedAt:        time.Now(),

@@ -44,6 +44,9 @@ const (
 	DefaultAttachmentFileMiB  = 25
 	DefaultAttachmentTurnMiB  = 100
 	DefaultAttachmentStoreMiB = 200
+	DefaultOutboundFiles      = 5
+	DefaultOutboundFileMiB    = 25
+	DefaultOutboundTurnMiB    = 100
 	ColdPollFastInterval      = time.Minute
 	ColdPollFastWindow        = 10 * time.Minute
 	ColdPollSlowInterval      = 5 * time.Minute
@@ -53,15 +56,16 @@ const (
 
 // Config is the whole configuration file.
 type Config struct {
-	Slack       Slack       `toml:"slack"`
-	Gateway     Gateway     `toml:"gateway"`
-	ChatTools   ChatTools   `toml:"chat_tools"`
-	Attachments Attachments `toml:"attachments"`
-	Paths       Paths       `toml:"paths"`
-	Concurrency Concurrency `toml:"concurrency"`
-	Render      Render      `toml:"render"`
-	Behavior    Behavior    `toml:"behavior"`
-	Log         Log         `toml:"log"`
+	Slack         Slack         `toml:"slack"`
+	Gateway       Gateway       `toml:"gateway"`
+	ChatTools     ChatTools     `toml:"chat_tools"`
+	OutboundFiles OutboundFiles `toml:"outbound_files"`
+	Attachments   Attachments   `toml:"attachments"`
+	Paths         Paths         `toml:"paths"`
+	Concurrency   Concurrency   `toml:"concurrency"`
+	Render        Render        `toml:"render"`
+	Behavior      Behavior      `toml:"behavior"`
+	Log           Log           `toml:"log"`
 
 	path string
 }
@@ -180,6 +184,23 @@ type ChatTools struct {
 	MaxResultBytes int    `toml:"max_result_bytes"`
 }
 
+// OutboundFiles enables the opt-in chat_send_file tool and Slack upload of the
+// files a pi-chat turn stages. It shares the chat-tools extension and broker so
+// the local authority and credential boundary stay the same; sending is a
+// separate capability and is never implied by chat_tools.enabled.
+type OutboundFiles struct {
+	Enabled    bool `toml:"enabled"`
+	MaxFiles   int  `toml:"max_files"`
+	MaxFileMiB int  `toml:"max_file_mib"`
+	MaxTurnMiB int  `toml:"max_turn_mib"`
+}
+
+// SessionToolsEnabled reports whether newly created sessions need the shared
+// pi-chat extension and broker at all.
+func (c *Config) SessionToolsEnabled() bool {
+	return c.ChatTools.Enabled || c.OutboundFiles.Enabled
+}
+
 // Attachments bounds non-image Slack uploads saved for the agent. Images keep
 // their native prompt limits; these values cover files streamed into the
 // session attachment store and its per-session disk budget.
@@ -280,6 +301,11 @@ func Defaults() *Config {
 			TimeoutSeconds: DefaultChatToolsTimeout,
 			MaxMessages:    DefaultChatToolsMessages,
 			MaxResultBytes: DefaultChatToolsBytes,
+		},
+		OutboundFiles: OutboundFiles{
+			MaxFiles:   DefaultOutboundFiles,
+			MaxFileMiB: DefaultOutboundFileMiB,
+			MaxTurnMiB: DefaultOutboundTurnMiB,
 		},
 		Attachments: Attachments{
 			MaxFiles:      DefaultAttachmentFiles,
@@ -395,7 +421,7 @@ func (c *Config) Validate() error {
 	require("gateway.state_dir", c.Gateway.StateDir)
 	require("gateway.admin_token_file", c.Gateway.AdminTokenFile)
 	require("gateway.thread_token_file", c.Gateway.ThreadTokenFile)
-	if c.ChatTools.Enabled {
+	if c.SessionToolsEnabled() {
 		require("chat_tools.extension_path", c.ChatTools.ExtensionPath)
 		require("chat_tools.socket_path", c.ChatTools.SocketPath)
 	}
@@ -407,6 +433,15 @@ func (c *Config) Validate() error {
 	}
 	if c.ChatTools.MaxResultBytes < 256 || c.ChatTools.MaxResultBytes > DefaultChatToolsBytes {
 		errs = append(errs, fmt.Errorf("chat_tools.max_result_bytes must be between 256 and %d, got %d", DefaultChatToolsBytes, c.ChatTools.MaxResultBytes))
+	}
+	if c.OutboundFiles.MaxFiles < 1 || c.OutboundFiles.MaxFiles > 20 {
+		errs = append(errs, fmt.Errorf("outbound_files.max_files must be between 1 and 20, got %d", c.OutboundFiles.MaxFiles))
+	}
+	if c.OutboundFiles.MaxFileMiB < 1 || c.OutboundFiles.MaxFileMiB > 512 {
+		errs = append(errs, fmt.Errorf("outbound_files.max_file_mib must be between 1 and 512, got %d", c.OutboundFiles.MaxFileMiB))
+	}
+	if c.OutboundFiles.MaxTurnMiB < c.OutboundFiles.MaxFileMiB || c.OutboundFiles.MaxTurnMiB > 1024 {
+		errs = append(errs, fmt.Errorf("outbound_files.max_turn_mib must be at least max_file_mib and at most 1024, got %d", c.OutboundFiles.MaxTurnMiB))
 	}
 	if c.Attachments.MaxFiles < 1 || c.Attachments.MaxFiles > 20 {
 		errs = append(errs, fmt.Errorf("attachments.max_files must be between 1 and 20, got %d", c.Attachments.MaxFiles))
@@ -420,7 +455,7 @@ func (c *Config) Validate() error {
 	if c.Attachments.MaxSessionMiB < c.Attachments.MaxTurnMiB || c.Attachments.MaxSessionMiB > 4096 {
 		errs = append(errs, fmt.Errorf("attachments.max_session_mib must be at least max_turn_mib and at most 4096, got %d", c.Attachments.MaxSessionMiB))
 	}
-	if c.ChatTools.Enabled {
+	if c.SessionToolsEnabled() {
 		protectedPaths := []struct{ name, path string }{
 			{"config file", c.Path()},
 			{"chat_tools.socket_path", c.ChatTools.SocketPath},
@@ -605,6 +640,9 @@ func (c *Config) Summary() []string {
 		fmt.Sprintf("chat tools: %s (extension: %s, socket: %s, max %d messages / %d bytes / %ds)",
 			onOff(c.ChatTools.Enabled), c.ChatTools.ExtensionPath, c.ChatTools.SocketPath,
 			c.ChatTools.MaxMessages, c.ChatTools.MaxResultBytes, c.ChatTools.TimeoutSeconds),
+		fmt.Sprintf("outbound files: %s (max %d files, %d MiB/file, %d MiB/turn)",
+			onOff(c.OutboundFiles.Enabled), c.OutboundFiles.MaxFiles,
+			c.OutboundFiles.MaxFileMiB, c.OutboundFiles.MaxTurnMiB),
 		fmt.Sprintf("attachments: max %d files, %d MiB/file, %d MiB/turn, %d MiB/session",
 			c.Attachments.MaxFiles, c.Attachments.MaxFileMiB, c.Attachments.MaxTurnMiB, c.Attachments.MaxSessionMiB),
 		fmt.Sprintf("allowed users: %s", joinOr(c.Slack.Access.AllowedUsers, "none — every request is denied")),

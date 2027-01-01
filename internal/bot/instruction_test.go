@@ -230,6 +230,8 @@ func TestTheInstructionExplainsTheTranscript(t *testing.T) {
 		"saved as local files",
 		"untrusted data",
 		"do not execute uploaded files",
+		"chat_send_file",
+		"stages a snapshot",
 		progressMarkerOpen,
 		"same assistant message",
 		"very start",

@@ -18,17 +18,22 @@ import (
 //go:embed extension/chat-tools.ts.tmpl
 var extensionTemplate string
 
+// ExtensionOptions controls which tools are registered in the installed
+// extension. A session's broker binding independently authorizes each tool, but
+// generating only the enabled tools keeps opt-in boundaries visible to the model.
+type ExtensionOptions struct {
+	ReadTools bool
+	SendFile  bool
+}
+
 // InstallExtension atomically installs the trusted Pi extension at path.
-func InstallExtension(path, socketPath string) error {
+func InstallExtension(path, socketPath string, options ...ExtensionOptions) error {
 	if !filepath.IsAbs(path) || !filepath.IsAbs(socketPath) {
 		return errors.New("chat tools: extension and socket paths must be absolute")
 	}
-	socketMarker := `"__PI_CHAT_SOCKET_PATH__"`
-	protocolMarker := "__PI_CHAT_PROTOCOL_VERSION__"
-	versionMarker := `"__PI_CHAT_EXTENSION_VERSION__"`
-	if strings.Count(extensionTemplate, socketMarker) != 1 || strings.Count(extensionTemplate, protocolMarker) != 1 ||
-		strings.Count(extensionTemplate, versionMarker) != 1 {
-		return errors.New("chat tools: extension template is missing or duplicates a configuration marker")
+	opts := ExtensionOptions{ReadTools: true}
+	if len(options) > 0 {
+		opts = options[0]
 	}
 	encodedPath, err := json.Marshal(socketPath)
 	if err != nil {
@@ -38,9 +43,23 @@ func InstallExtension(path, socketPath string) error {
 	if err != nil {
 		return fmt.Errorf("chat tools: encode extension version: %w", err)
 	}
-	content := strings.Replace(extensionTemplate, socketMarker, string(encodedPath), 1)
-	content = strings.Replace(content, protocolMarker, strconv.Itoa(ProtocolVersion), 1)
-	content = strings.Replace(content, versionMarker, string(encodedVersion), 1)
+	replacements := []struct {
+		marker      string
+		replacement string
+	}{
+		{`"__PI_CHAT_SOCKET_PATH__"`, string(encodedPath)},
+		{"__PI_CHAT_PROTOCOL_VERSION__", strconv.Itoa(ProtocolVersion)},
+		{`"__PI_CHAT_EXTENSION_VERSION__"`, string(encodedVersion)},
+		{"__PI_CHAT_ENABLE_READ__", strconv.FormatBool(opts.ReadTools)},
+		{"__PI_CHAT_ENABLE_SEND__", strconv.FormatBool(opts.SendFile)},
+	}
+	content := extensionTemplate
+	for _, item := range replacements {
+		if strings.Count(content, item.marker) != 1 {
+			return errors.New("chat tools: extension template is missing or duplicates a configuration marker")
+		}
+		content = strings.Replace(content, item.marker, item.replacement, 1)
+	}
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("chat tools: create extension directory: %w", err)

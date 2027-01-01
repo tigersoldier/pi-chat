@@ -596,6 +596,14 @@ once, not per turn.
       untrusted data. Regression coverage includes real Slack OpenAttachment streaming,
       image classification, sign-in HTML rejection, file limits, retention, cleanup and
       transcript ordering.
+- [x] Outbound file sending: opt-in `[outbound_files]` grants the shared chat-tools
+      extension and broker a separate `send_file` capability for new app-surface sessions.
+      `chat_send_file` validates workspace paths, rejects sensitive files and escaping
+      symlinks, snapshots into 0600 turn staging with configurable limits, and uploads
+      through Slack's external upload flow after the final reply; abort/failure discards
+      staging, upload errors are visible, and startup sweeps orphaned staging. Tests cover
+      broker capability routing, path/limit rejection, snapshot ownership, upload failure,
+      Slack upload/scope/URL checks and cleanup.
 - [ ] `/pi resume` picker polish; metrics
 
 ### M7 — Context-aware agent sessions

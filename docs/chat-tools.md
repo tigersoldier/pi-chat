@@ -1,6 +1,8 @@
-# Read-only chat tools
+# Chat tools
 
 `[chat_tools] enabled = true` opts newly created Pi sessions into a small, read-only Slack tool set. The default is off. It exposes `chat_read_thread`, `chat_read_message`, and `chat_get_user`; it does not expose search, arbitrary Slack API calls, or writes.
+
+`[outbound_files] enabled = true` is a separate, opt-in capability that adds `chat_send_file` to the same shared extension and broker for newly created app-surface sessions. It is never implied by `[chat_tools]` and is not granted to the self-DM surface. The agent supplies only a workspace path and optional caption; the broker verifies the active turn and durable session binding, rejects paths outside the session workspace, escaping symlinks and sensitive filenames, snapshots the file into a private per-turn staging directory, and the core uploads it into the bound thread after the reply finishes. Staging is not sending; aborted or failed turns discard it, and upload failures are reported visibly. Limits live under `[outbound_files]` (`max_files`, `max_file_mib`, `max_turn_mib`), and the Slack app needs `files:write`.
 
 ## How access is bound
 
@@ -20,7 +22,7 @@ Pi session files normally persist tool results. Anyone else attached to the same
 
 ## Resume, deletion and opt-out
 
-Bindings survive daemon restart and are keyed separately from thread ownership so retired sessions can still be resumed by their originating thread. Deleting a session or receiving a definitive gateway deletion revokes its binding. Reusing an active session from a different origin is not silently rebound.
+Bindings survive daemon restart and are keyed separately from thread ownership so retired sessions can still be resumed by their originating thread. Deleting a session or receiving a definitive gateway deletion revokes its binding. Reusing an active session from a different origin is not silently rebound. Enabling `[outbound_files]` later does not grant existing sessions the `send_file` capability; use `/new` to create a session with it.
 
 Existing or externally adopted sessions without a pi-chat binding remain usable as normal Pi sessions, but have no chat-tool authority; root `/pi resume` says so and points to `@pi /new` for a new tool-enabled session. Disabling the feature stops the broker; any already-running extension then fails closed with a broker-unavailable tool error. Re-enabling it restores access only to sessions with an active binding and a matching extension version.
 
