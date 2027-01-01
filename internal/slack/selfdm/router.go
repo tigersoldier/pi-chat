@@ -29,9 +29,11 @@ type Router struct {
 // Handle processes one message. It never blocks on a turn: the core starts
 // those in the background, and the poller has more messages to hand over.
 func (r *Router) Handle(ctx context.Context, m slack.Message) {
-	if m.TS == "" || m.Subtype != "" || m.BotID != "" {
+	if m.TS == "" || (m.Subtype != "" && m.Subtype != "file_share") || m.BotID != "" {
 		// Joins, edits, deletions and other apps' posts: none of them is a
 		// request, and every one of them would otherwise become a prompt.
+		// file_share is how Slack marks an upload; keep it so the core can
+		// surface the unsupported-attachment notice instead of ignoring it.
 		return
 	}
 	if m.User == "" {

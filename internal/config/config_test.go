@@ -109,6 +109,25 @@ func TestLoadOverridesDefaultsAndExpandsHome(t *testing.T) {
 	}
 }
 
+func TestAttachmentsConfigDefaultsAndOverrides(t *testing.T) {
+	home(t)
+	cfg := Defaults()
+	if cfg.Attachments.MaxFiles != DefaultAttachmentFiles ||
+		cfg.Attachments.MaxFileMiB != DefaultAttachmentFileMiB ||
+		cfg.Attachments.MaxTurnMiB != DefaultAttachmentTurnMiB ||
+		cfg.Attachments.MaxSessionMiB != DefaultAttachmentStoreMiB {
+		t.Fatalf("attachment defaults = %+v", cfg.Attachments)
+	}
+	path := writeConfig(t, "[attachments]\nmax_files = 7\nmax_file_mib = 10\nmax_turn_mib = 20\nmax_session_mib = 40\n")
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Attachments != (Attachments{MaxFiles: 7, MaxFileMiB: 10, MaxTurnMiB: 20, MaxSessionMiB: 40}) {
+		t.Fatalf("loaded attachments = %+v", loaded.Attachments)
+	}
+}
+
 func TestChatToolsConfigIsExpandedAndBounded(t *testing.T) {
 	dir := home(t)
 	path := writeConfig(t, strings.Join([]string{

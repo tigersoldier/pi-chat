@@ -587,7 +587,16 @@ once, not per turn.
       10 MiB-total limits, eight-read cap, bounded timeouts and visible failures.
       Regression coverage includes the actual gateway wire frame, private downloads,
       unsafe redirects, scope errors, thread filtering and size limits.
-- [ ] General attachment passthrough; `/pi resume` picker polish; metrics
+- [x] General attachment passthrough: non-image uploads keep their Slack file identity,
+      stream through the authenticated files.info download path, and are saved into a
+      session-scoped attachment store with safe filenames, 0600/0700 permissions,
+      configurable file count/byte/turn/session limits, oldest-first quota pruning,
+      delete cleanup and startup orphan sweeps. Prompts carry a path/MIME/size manifest
+      inside the trigger or conversation block; the instruction marks uploads as
+      untrusted data. Regression coverage includes real Slack OpenAttachment streaming,
+      image classification, sign-in HTML rejection, file limits, retention, cleanup and
+      transcript ordering.
+- [ ] `/pi resume` picker polish; metrics
 
 ### M7 — Context-aware agent sessions
 

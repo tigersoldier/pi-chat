@@ -152,13 +152,13 @@ func (th *thread) compose(said []Said, triggerTS string) observation {
 	kept := make([]string, 0, len(lines))
 	budget := transcriptBudget
 	dropped := 0
-	for i := len(lines) - 1; i >= 0; i-- {
-		if len(lines[i])+1 > budget {
+	for i, line := range slices.Backward(lines) {
+		if len(line)+1 > budget {
 			dropped = i + 1
 			break
 		}
-		budget -= len(lines[i]) + 1
-		kept = append(kept, lines[i])
+		budget -= len(line) + 1
+		kept = append(kept, line)
 	}
 	slices.Reverse(kept)
 
@@ -205,15 +205,15 @@ func isControlCommand(s Said, names map[string]struct{}) bool {
 	if !strings.HasPrefix(text, "<@") {
 		return false
 	}
-	end := strings.IndexByte(text, '>')
-	if end < 0 {
+	_, rest, ok := strings.Cut(text, ">")
+	if !ok {
 		return false
 	}
-	name, _ := splitCommand(strings.TrimSpace(text[end+1:]))
+	name, _ := splitCommand(strings.TrimSpace(rest))
 	if name == "" {
 		return false
 	}
-	_, ok := names[name]
+	_, ok = names[name]
 	return ok
 }
 

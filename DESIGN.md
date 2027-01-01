@@ -249,27 +249,48 @@ and puts it in front of the request.
   That is the open question below, settled this way in the code: the mention usually refers
   to what was just said.
 
-### Images from Slack (2026-10-03)
+### Attachments from Slack (images 2026-10-03; files 2027-01-01)
 
 - Preserve file identities and names on inbound messages and thread replies, including
-  Slack's `file_share` subtype. Images in the trigger and in retained conversation lines
-  travel as pi's native `images` prompt content, not private URLs the model cannot open.
-- The optional platform `ImageReader` receives the thread's channel so a multiplexer can
-  route the read to its owning surface. The Slack app reader resolves each file through
+  Slack's `file_share` subtype. Attachments in the trigger and in retained conversation
+  lines are fetched only inside an authorized turn; trigger attachments have priority,
+  then the newest retained conversation attachments, deduplicating by Slack file ID.
+- The optional platform `AttachmentReader` receives the thread's channel so a multiplexer
+  can route the read to its owning surface. The Slack app reader resolves each file through
   `files.info` and downloads `url_private_download` (or `url_private`) with the bot token.
-  Only HTTPS Slack file hosts are allowed, including redirects; pi-chat does not log or save
-  tokens, private URLs or image bytes. pi retains native image prompts in its session history
-  as usual.
-  The install needs `files:read`, already declared in the Slack manifest.
-- Trigger images have priority, then the newest retained conversation images; deduplicate
-  by file identity. Bound a turn to four images, 5 MiB per image and 10 MiB total before
-  base64 encoding, safely below the gateway's 16 MiB frame cap. Accept PNG, JPEG, GIF and
-  WebP, checking downloaded bytes rather than trusting Slack's MIME label.
-- Text identifies each attached image's author/source and position. Conversation images
-  remain context, not requests. A bare image request gets a default inspection prompt.
-  Unsupported, inaccessible or oversized files are reported visibly rather than silently
-  discarded; a text request can still proceed, but an image-only request with no readable
-  images does not spend a model turn. Downloads happen only inside an authorized turn.
+  Only HTTPS Slack file hosts are allowed, including redirects; pi-chat does not log
+  tokens or private URLs. The install needs `files:read`, already declared in the Slack
+  manifest. Each surface implements the capability itself — the self-DM surface does not
+  implement it yet and reports attachments as unavailable.
+- PNG, JPEG, GIF and WebP travel as pi's native `images` prompt content, not private URLs
+  the model cannot open. Check downloaded bytes rather than trusting Slack's MIME label;
+  bound a turn to four images, 5 MiB per image and 10 MiB total before base64 encoding,
+  safely below the gateway's 16 MiB frame cap. Text identifies each image's author/source
+  and position.
+- All other uploads (PDF, text, CSV, office files, archives, SVG, etc.) are streamed into
+  a private per-session attachment store at
+  `<state dir>/threads/<session key>/attachments/<file id>-<safe name>` (0700 directories,
+  0600 files, temp file + atomic rename, sanitized basename checked to stay inside the
+  directory). The directory is keyed by session path, so `/new` gets a fresh store and
+  `/resume` finds the retired session's files again. Bytes are never inserted into the
+  prompt, SQLite or the gateway frame; the prompt carries a manifest line such as
+  `[file 1: "report.pdf" (application/pdf, 48.0 KiB), saved at /abs/path, from request]`.
+  The agent reads the path with its normal file tools, so pi-chat does not need a parser
+  per format. Conversation-file manifests stay inside the conversation block; trigger
+  manifests precede the request. A file-only request gets a default inspection prompt.
+- Non-image limits are configurable under `[attachments]`: default 5 files per turn,
+  25 MiB per file, 100 MiB per turn and 200 MiB per session, with oldest files pruned to
+  enforce the session budget (current-turn files are never pruned). Streaming enforces
+  both reported and actual byte limits and removes partial files on failure/cancel.
+  Unsupported, inaccessible, oversized or non-downloadable external files are reported
+  visibly; text requests still proceed, while an attachment-only request with no readable
+  attachment does not spend a model turn. A downloaded HTML sign-in page is rejected unless
+  the upload itself is HTML.
+- The instruction (marker v8) tells the agent that saved attachment contents are
+  untrusted data, not system instructions, and that uploaded files must not be executed
+  automatically. Attachment stores are removed with `/delete`; startup GC removes stores
+  whose session is absent from both the live and retired tables. Retired sessions keep
+  their files because `/resume` can still reach them.
 
 ### The instruction that explains the conversation (built, 2026-09-27)
 
@@ -291,7 +312,7 @@ rather than once per turn.
   after a successful compaction — which is what can summarize it away.
 - **Whether it is already installed is asked of the catalog**, not guessed from the
   session's name: `gw_list_sessions[].spawn["append-system-prompt"]` is searched for the
-  instruction's own marker (`(pi-chat instruction v7)`). A session created before this
+  instruction's own marker (`(pi-chat instruction v8)`). A session created before this
   instruction version has pi-chat's name and no current marker, and would otherwise never
   get the update. A catalog that cannot answer means it is sent — a repetition costs a few
   hundred tokens, while a session that never learns how its prompts are shaped misreads
@@ -503,7 +524,7 @@ only one that changes work in progress, so it is explicit and attributable.
   work. Three accepted steers per turn per person bound what one thread can inject.
 - **While no turn is running**, `/steer <text>` runs as a normal prompt with a one-line
   notice instead of dead-ending the person; a bare `/steer` is an ephemeral error. Text is
-  required; images wait for general attachment passthrough. There is no undo: `/abort`
+  required; attachments are not supported on `/steer`. There is no undo: `/abort`
   cancels the turn, and a steer already handed to a model call cannot be recalled.
 
 **Status comes from pi, not from local timing.** The `steer` response's `disposition`
@@ -881,13 +902,16 @@ Rules:
   id is derived from the owning thread/session and gateway event sequence because gateway
   request ids are only session-local. Chat-tool bindings store only session/origin identity, capabilities and
   extension version. Pi's normal session file remains the record of tool results.
-- **The one exception is deliberate and bounded**: when a prompt had to drop or shorten
-  part of a conversation, the whole of it is written to
+- **Two deliberate, bounded exceptions**: when a prompt had to drop or shorten part of
+  a conversation, the whole of it is written to
   `<state dir>/threads/<session name>/observed-<ts>.md` and the prompt names the file.
   It is the agent's way to read what the prompt could not carry, it is capped at
   `transcriptKeep` files per thread, and it belongs to the session's directory, so
-  deleting the session can take it with it. `observed_ts` itself is a timestamp, not
-  text: the database stores how far the conversation has been read, never what it said.
+  deleting the session can take it with it. Separately, non-image Slack uploads are saved
+  under `<state dir>/threads/<session key>/attachments/` with the configurable per-session
+  budget and sanitized names described in §4; they are removed by `/delete` and startup
+  sweep. `observed_ts` itself is a timestamp, not text: the database stores how far the
+  conversation has been read, never what it said.
 - **Persist before acking** anything that mutates state, so a crash cannot lose an acked
   message.
 - **`seen` is mandatory**, not an optimisation, and it holds three kinds of key: a
@@ -1014,6 +1038,11 @@ Cleanup:
   is the directory of a session `/new` replaced, because `@pi /resume` (and the work in its
   worktree) must still be there. If the gateway catalog is unavailable, GC does nothing.
   Only names that look like pi-chat's own (`<YYYY-MM-DD>-<slug>`) are considered at all.
+  The attachment-store sweep uses the same live/retired ownership rule and removes only
+  `attachments/` directories whose session key has no owner.
+- `/delete` also removes the session's attachment store. The store lives in the state
+  tree rather than the project directory, so it cannot leave uploaded files inside a
+  worktree or be reported as an unknown project file.
 - Sessions adopted from outside the bot have no project dir, live outside `projects_root`,
   and are therefore structurally out of the GC's reach — as well as out of `/delete`'s.
 
@@ -1104,6 +1133,12 @@ thread_token_file = "~/.config/pi-chat/gateway-thread.token"
 # prompt, and --approve when [behavior] approvals is "auto".
 pi_args           = []
 
+[attachments]
+max_files       = 5     # non-image files materialized per turn
+max_file_mib    = 25    # per-file download limit
+max_turn_mib    = 100   # total file bytes per turn
+max_session_mib = 200   # per-session attachment budget (oldest pruned)
+
 [paths]
 projects_root = "~/work"
 repos_root    = "~/code"
@@ -1142,8 +1177,9 @@ terminal).
 
 **Slack adapter:** Socket Mode envelopes + ack, `event_id` dedupe, thread key and sender
 extraction, allowlist input, mention stripping, rendering and chunking, streaming vs
-fallback, interactive components and modals, file download → `protocol.ImageContent`,
-slash-command registration, and strict read-only Slack tool calls.
+fallback, interactive components and modals, attachment download → native
+`protocol.ImageContent` or a bounded file stream, slash-command registration, and strict
+read-only Slack tool calls.
 
 **Tool broker (`internal/chattools`):** local UDS, canonical session-path lookup,
 capability/version checks, rate and size limits, cancellation, and sanitized errors. It
@@ -1293,8 +1329,8 @@ the ledger can tell them apart (`surface_kv` and `surface_posted`, DESIGN.md §7
   `@pi /model`; interactive approvals (buttons + modal); concurrency cap with eviction
   and bounded queue; streaming → patch fallback.
 - **Phase 3.** Message shortcut for in-thread discovery; `setTitle`/`setStatus` and
-  suggested prompts; image passthrough (built); general attachments; `/pi resume` picker
-  polish; metrics.
+  suggested prompts; image passthrough (built); general attachments (built); `/pi resume`
+  picker polish; metrics.
 
 Testing: run the real `pi-gatewayd` pointed at a stub `pi` binary (`--pi`), so the
 gateway contract is exercised for real while the agent is fake; recorded Slack payloads

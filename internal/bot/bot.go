@@ -137,12 +137,12 @@ func (b *Bot) HandleMessage(ctx context.Context, m Message) {
 		return
 	}
 
-	// Reject image-only requests before creating or attaching a session when the
-	// routed surface cannot read images. Text requests can still proceed with a
-	// warning for any unreadable attachments.
+	// Reject attachment-only requests before creating or attaching a session when
+	// the routed surface cannot read attachments. Text requests can still proceed
+	// with a warning for any unreadable attachments.
 	if strings.TrimSpace(m.Text) == "" && len(m.Files) > 0 {
-		reader, ok := b.plat.(ImageReader)
-		if !ok || !reader.CanReadImage(m.Thread.Channel) {
+		reader, ok := b.plat.(AttachmentReader)
+		if !ok || !reader.CanReadAttachment(m.Thread.Channel) {
 			acknowledge(true)
 			b.reply(ctx, Notice{Thread: &m.Thread, UserID: m.UserID,
 				Text: "This platform cannot read attachments — send the text instead."})

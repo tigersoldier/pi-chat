@@ -65,6 +65,15 @@ timeout_seconds  = 15
 max_messages     = 50
 max_result_bytes = 16384
 
+[attachments]
+# Non-image Slack uploads are saved under the session's state directory and
+# shown to the agent as local file paths. Images keep their own native prompt
+# limits. These bounds cover streamed files and the per-session disk budget.
+max_files       = 5     # files materialized per turn
+max_file_mib    = 25    # per-file download limit
+max_turn_mib    = 100   # total file bytes per turn
+max_session_mib = 200   # attachment store budget per session (oldest pruned)
+
 [paths]
 projects_root = "~/work"                                    # new sessions get a project dir
 repos_root    = "~/code"                                    # your git repositories

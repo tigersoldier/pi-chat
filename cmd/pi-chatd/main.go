@@ -154,6 +154,11 @@ func run(cfg *config.Config) error {
 	} else if len(removed) > 0 {
 		log.Info("swept orphaned project directories", "count", len(removed))
 	}
+	if removed, err := core.SweepAttachments(ctx); err != nil {
+		log.Warn("the attachment store sweep reported problems", "error", err)
+	} else if len(removed) > 0 {
+		log.Info("swept orphaned attachment stores", "count", len(removed))
+	}
 
 	loops := make([]ingress, 0, 2)
 	if sl.app != nil {
