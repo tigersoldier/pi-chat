@@ -110,11 +110,12 @@ func (c *capablePlatform) RecoverInterruptedProgress(_ context.Context, t bot.Th
 	return nil
 }
 
-func (c *capablePlatform) CanReadImage(string) bool { return true }
+func (c *capablePlatform) CanReadAttachment(string) bool { return true }
 
-func (c *capablePlatform) ReadImage(_ context.Context, channel string, file bot.Attachment) (protocol.ImageContent, error) {
+func (c *capablePlatform) OpenAttachment(_ context.Context, channel string, file bot.Attachment) (bot.AttachmentContent, error) {
 	c.imageReads = append(c.imageReads, channel+":"+file.ID)
-	return protocol.NewImage([]byte(file.ID), "image/png"), nil
+	img := protocol.NewImage([]byte(file.ID), "image/png")
+	return bot.AttachmentContent{MIMEType: img.MIMEType, Image: &img}, nil
 }
 
 // TestMuxRoutesByChannel is the whole rule: the configured self-DM channel goes
@@ -199,13 +200,13 @@ func TestMuxRoutesImageReadsByChannel(t *testing.T) {
 	dm := &capablePlatform{}
 	mux := NewMultiPlatform(discardLogger(), app, map[string]bot.Platform{"D1": dm})
 
-	if _, err := mux.ReadImage(ctx, "D1", bot.Attachment{ID: "self"}); err != nil {
-		t.Fatalf("ReadImage in the self-DM: %v", err)
+	if _, err := mux.OpenAttachment(ctx, "D1", bot.Attachment{ID: "self"}); err != nil {
+		t.Fatalf("OpenAttachment in the self-DM: %v", err)
 	}
-	if _, err := mux.ReadImage(ctx, "C9", bot.Attachment{ID: "app"}); err != nil {
-		t.Fatalf("ReadImage in a channel: %v", err)
+	if _, err := mux.OpenAttachment(ctx, "C9", bot.Attachment{ID: "app"}); err != nil {
+		t.Fatalf("OpenAttachment in a channel: %v", err)
 	}
-	if !mux.CanReadImage("D1") || !mux.CanReadImage("C9") {
+	if !mux.CanReadAttachment("D1") || !mux.CanReadAttachment("C9") {
 		t.Fatal("the mux should expose each capable route")
 	}
 	if len(dm.imageReads) != 1 || dm.imageReads[0] != "D1:self" {
@@ -275,11 +276,11 @@ func TestMuxCapabilitiesFollowTheSurface(t *testing.T) {
 	if err := mux.AcknowledgeRequest(ctx, bot.Message{Thread: bot.Thread{Channel: "C9"}}, true); err != nil {
 		t.Errorf("AcknowledgeRequest on a surface without the capability must be a no-op, got: %v", err)
 	}
-	if !mux.CanReadImage("D1") || mux.CanReadImage("C9") {
-		t.Errorf("image support should follow the owning surface: D1=%t C9=%t", mux.CanReadImage("D1"), mux.CanReadImage("C9"))
+	if !mux.CanReadAttachment("D1") || mux.CanReadAttachment("C9") {
+		t.Errorf("attachment support should follow the owning surface: D1=%t C9=%t", mux.CanReadAttachment("D1"), mux.CanReadAttachment("C9"))
 	}
-	if _, err := mux.ReadImage(ctx, "C9", bot.Attachment{ID: "F1"}); err == nil {
-		t.Error("ReadImage on a surface without the capability must fail")
+	if _, err := mux.OpenAttachment(ctx, "C9", bot.Attachment{ID: "F1"}); err == nil {
+		t.Error("OpenAttachment on a surface without the capability must fail")
 	}
 
 	said, err := mux.Conversation(ctx, bot.Thread{Channel: "D1"}, "")

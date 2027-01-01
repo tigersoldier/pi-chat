@@ -953,6 +953,9 @@ func (th *thread) destroy(ctx context.Context) (deleteReport, error) {
 			th.log.Error("cannot revoke the deleted session's chat-tools binding", "path", row.SessionPath, "error", err)
 		}
 	}
+	if row.SessionPath != "" || row.SessionID != "" {
+		th.removeAttachmentStore(row.SessionPath, row.SessionID)
+	}
 
 	if row.ProjectDir != "" {
 		var err error

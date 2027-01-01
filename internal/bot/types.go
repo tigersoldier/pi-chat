@@ -2,6 +2,7 @@ package bot
 
 import (
 	"context"
+	"io"
 	"strings"
 	"time"
 
@@ -126,13 +127,23 @@ type Attachment struct {
 	Name string
 }
 
-// ImageReader is implemented by platforms that can download image attachments.
+// AttachmentContent is one fetched platform attachment. Exactly one of Image
+// and Body is set: supported images become native pi image content, while other
+// files stream to the core-owned attachment store. The caller closes Body.
+type AttachmentContent struct {
+	MIMEType string
+	Size     int64
+	Image    *protocol.ImageContent
+	Body     io.ReadCloser
+}
+
+// AttachmentReader is implemented by platforms that can download attachments.
 // The channel identifies the owning surface when a platform multiplexes several
-// surfaces, and lets the core reject image-only requests before starting a turn
-// on a surface that cannot read them.
-type ImageReader interface {
-	CanReadImage(channel string) bool
-	ReadImage(ctx context.Context, channel string, file Attachment) (protocol.ImageContent, error)
+// surfaces, and lets the core reject attachment-only requests before starting a
+// turn on a surface that cannot read them.
+type AttachmentReader interface {
+	CanReadAttachment(channel string) bool
+	OpenAttachment(ctx context.Context, channel string, file Attachment) (AttachmentContent, error)
 }
 
 // Command is one inbound command: a slash command at a channel or DM root, or

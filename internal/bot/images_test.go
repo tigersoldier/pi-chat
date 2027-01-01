@@ -22,20 +22,21 @@ type imagePlatform struct {
 	readFiles    []string
 	readChannels []string
 	canRead      func(string) bool
-	read         func(context.Context, string, Attachment) (protocol.ImageContent, error)
+	read         func(context.Context, string, Attachment) (AttachmentContent, error)
 }
 
-func (p *imagePlatform) CanReadImage(channel string) bool {
+func (p *imagePlatform) CanReadAttachment(channel string) bool {
 	return p.canRead == nil || p.canRead(channel)
 }
 
-func (p *imagePlatform) ReadImage(ctx context.Context, channel string, f Attachment) (protocol.ImageContent, error) {
+func (p *imagePlatform) OpenAttachment(ctx context.Context, channel string, f Attachment) (AttachmentContent, error) {
 	p.readFiles = append(p.readFiles, f.ID)
 	p.readChannels = append(p.readChannels, channel)
 	if p.read != nil {
 		return p.read(ctx, channel, f)
 	}
-	return protocol.NewImage([]byte(f.ID), "image/png"), nil
+	img := protocol.NewImage([]byte(f.ID), "image/png")
+	return AttachmentContent{MIMEType: img.MIMEType, Image: &img}, nil
 }
 
 func imageThread(t *testing.T) (*thread, *imagePlatform) {
@@ -100,8 +101,8 @@ func TestPreparePromptDeduplicatesAndPrioritizesTheRequestThenNewestContext(t *t
 
 func TestPreparePromptWarnsAndPreservesTextWhenAnImageFails(t *testing.T) {
 	th, p := imageThread(t)
-	p.read = func(context.Context, string, Attachment) (protocol.ImageContent, error) {
-		return protocol.ImageContent{}, errors.New("permission denied")
+	p.read = func(context.Context, string, Attachment) (AttachmentContent, error) {
+		return AttachmentContent{}, errors.New("permission denied")
 	}
 	got, err := th.preparePrompt(context.Background(), Message{Text: "fix the failing test", Files: []Attachment{{ID: "F1", Name: "bug.png"}}}, observation{})
 	if err != nil || len(got.images) != 0 || len(got.warnings) != 1 || !strings.Contains(got.text, "permission denied") || !strings.HasSuffix(got.text, "fix the failing test") {
@@ -120,17 +121,18 @@ func TestPreparePromptEnforcesImageCountReadCountAndFrameBudget(t *testing.T) {
 		wantReads  int
 		wantImages int
 	}{
-		{"image count", 10, false, 4, 4},
+		{"image count", 10, false, 8, 4},
 		{"read count", 0, true, 8, 0},
 		{"total size", 4 << 20, false, 8, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			th, p := imageThread(t)
-			p.read = func(context.Context, string, Attachment) (protocol.ImageContent, error) {
+			p.read = func(context.Context, string, Attachment) (AttachmentContent, error) {
 				if tc.fail {
-					return protocol.ImageContent{}, errors.New("unsupported")
+					return AttachmentContent{}, errors.New("unsupported")
 				}
-				return protocol.NewImage(make([]byte, tc.size), "image/png"), nil
+				img := protocol.NewImage(make([]byte, tc.size), "image/png")
+				return AttachmentContent{MIMEType: img.MIMEType, Image: &img}, nil
 			}
 			m := Message{Text: "look"}
 			for i := range 10 {

@@ -40,6 +40,10 @@ const (
 	DefaultChatToolsTimeout   = 15
 	DefaultChatToolsMessages  = 50
 	DefaultChatToolsBytes     = 16 * 1024
+	DefaultAttachmentFiles    = 5
+	DefaultAttachmentFileMiB  = 25
+	DefaultAttachmentTurnMiB  = 100
+	DefaultAttachmentStoreMiB = 200
 	ColdPollFastInterval      = time.Minute
 	ColdPollFastWindow        = 10 * time.Minute
 	ColdPollSlowInterval      = 5 * time.Minute
@@ -52,6 +56,7 @@ type Config struct {
 	Slack       Slack       `toml:"slack"`
 	Gateway     Gateway     `toml:"gateway"`
 	ChatTools   ChatTools   `toml:"chat_tools"`
+	Attachments Attachments `toml:"attachments"`
 	Paths       Paths       `toml:"paths"`
 	Concurrency Concurrency `toml:"concurrency"`
 	Render      Render      `toml:"render"`
@@ -175,6 +180,16 @@ type ChatTools struct {
 	MaxResultBytes int    `toml:"max_result_bytes"`
 }
 
+// Attachments bounds non-image Slack uploads saved for the agent. Images keep
+// their native prompt limits; these values cover files streamed into the
+// session attachment store and its per-session disk budget.
+type Attachments struct {
+	MaxFiles      int `toml:"max_files"`
+	MaxFileMiB    int `toml:"max_file_mib"`
+	MaxTurnMiB    int `toml:"max_turn_mib"`
+	MaxSessionMiB int `toml:"max_session_mib"`
+}
+
 // Paths are the workspace convention (DESIGN.md §9).
 type Paths struct {
 	ProjectsRoot string `toml:"projects_root"`
@@ -265,6 +280,12 @@ func Defaults() *Config {
 			TimeoutSeconds: DefaultChatToolsTimeout,
 			MaxMessages:    DefaultChatToolsMessages,
 			MaxResultBytes: DefaultChatToolsBytes,
+		},
+		Attachments: Attachments{
+			MaxFiles:      DefaultAttachmentFiles,
+			MaxFileMiB:    DefaultAttachmentFileMiB,
+			MaxTurnMiB:    DefaultAttachmentTurnMiB,
+			MaxSessionMiB: DefaultAttachmentStoreMiB,
 		},
 		Paths: Paths{
 			ProjectsRoot: DefaultProjectsRoot,
@@ -386,6 +407,18 @@ func (c *Config) Validate() error {
 	}
 	if c.ChatTools.MaxResultBytes < 256 || c.ChatTools.MaxResultBytes > DefaultChatToolsBytes {
 		errs = append(errs, fmt.Errorf("chat_tools.max_result_bytes must be between 256 and %d, got %d", DefaultChatToolsBytes, c.ChatTools.MaxResultBytes))
+	}
+	if c.Attachments.MaxFiles < 1 || c.Attachments.MaxFiles > 20 {
+		errs = append(errs, fmt.Errorf("attachments.max_files must be between 1 and 20, got %d", c.Attachments.MaxFiles))
+	}
+	if c.Attachments.MaxFileMiB < 1 || c.Attachments.MaxFileMiB > 512 {
+		errs = append(errs, fmt.Errorf("attachments.max_file_mib must be between 1 and 512, got %d", c.Attachments.MaxFileMiB))
+	}
+	if c.Attachments.MaxTurnMiB < c.Attachments.MaxFileMiB || c.Attachments.MaxTurnMiB > 1024 {
+		errs = append(errs, fmt.Errorf("attachments.max_turn_mib must be at least max_file_mib and at most 1024, got %d", c.Attachments.MaxTurnMiB))
+	}
+	if c.Attachments.MaxSessionMiB < c.Attachments.MaxTurnMiB || c.Attachments.MaxSessionMiB > 4096 {
+		errs = append(errs, fmt.Errorf("attachments.max_session_mib must be at least max_turn_mib and at most 4096, got %d", c.Attachments.MaxSessionMiB))
 	}
 	if c.ChatTools.Enabled {
 		protectedPaths := []struct{ name, path string }{
@@ -572,6 +605,8 @@ func (c *Config) Summary() []string {
 		fmt.Sprintf("chat tools: %s (extension: %s, socket: %s, max %d messages / %d bytes / %ds)",
 			onOff(c.ChatTools.Enabled), c.ChatTools.ExtensionPath, c.ChatTools.SocketPath,
 			c.ChatTools.MaxMessages, c.ChatTools.MaxResultBytes, c.ChatTools.TimeoutSeconds),
+		fmt.Sprintf("attachments: max %d files, %d MiB/file, %d MiB/turn, %d MiB/session",
+			c.Attachments.MaxFiles, c.Attachments.MaxFileMiB, c.Attachments.MaxTurnMiB, c.Attachments.MaxSessionMiB),
 		fmt.Sprintf("allowed users: %s", joinOr(c.Slack.Access.AllowedUsers, "none — every request is denied")),
 		fmt.Sprintf("allowed channels: %s", joinOr(c.Slack.Access.AllowedChannels, "any channel the bot is in")),
 		fmt.Sprintf("projects root: %s", c.Paths.ProjectsRoot),

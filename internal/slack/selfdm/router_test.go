@@ -87,6 +87,22 @@ func TestRouterIgnoresWhatIsNotARequest(t *testing.T) {
 	}
 }
 
+func TestRouterKeepsFileShareMessages(t *testing.T) {
+	s, core, _, _ := surfaceFor(t, nil)
+	s.router.Handle(context.Background(), slack.Message{
+		TS: "5.0", User: "U1", Subtype: "file_share",
+		Files: []slack.File{{ID: "F1", Name: "report.pdf"}},
+	})
+	core.mu.Lock()
+	defer core.mu.Unlock()
+	if len(core.messages) != 1 || len(core.messages[0].Files) != 1 {
+		t.Fatalf("file_share message = %+v, want one message with its attachment", core.messages)
+	}
+	if got := core.messages[0].Files[0]; got.ID != "F1" || got.Name != "report.pdf" {
+		t.Errorf("attachment = %+v, want F1/report.pdf", got)
+	}
+}
+
 // TestRouterIgnoresItsOwnPosts: both authors are the same person, so the ledger
 // is the only thing that can tell them apart — and without it the agent's own
 // answer would come back as the next prompt.

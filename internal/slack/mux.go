@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/tigersoldier/pi-chat/internal/bot"
-	"github.com/tigersoldier/pi-gateway/protocol"
 )
 
 // MultiPlatform is the adapter half of the core/adapter split when more than one
@@ -203,27 +202,27 @@ func (m *MultiPlatform) OpenThread(ctx context.Context, channel, text string) (b
 	return thread, nil
 }
 
-// CanReadImage reports whether the surface for channel can read image attachments.
-func (m *MultiPlatform) CanReadImage(channel string) bool {
+// CanReadAttachment reports whether the surface for channel can read attachments.
+func (m *MultiPlatform) CanReadAttachment(channel string) bool {
 	platform, err := m.forChannel(channel)
 	if err != nil {
 		return false
 	}
-	reader, ok := platform.(bot.ImageReader)
-	return ok && reader.CanReadImage(channel)
+	reader, ok := platform.(bot.AttachmentReader)
+	return ok && reader.CanReadAttachment(channel)
 }
 
-// ReadImage downloads an attachment through the surface that owns its channel.
-func (m *MultiPlatform) ReadImage(ctx context.Context, channel string, file bot.Attachment) (protocol.ImageContent, error) {
+// OpenAttachment downloads an attachment through the surface that owns its channel.
+func (m *MultiPlatform) OpenAttachment(ctx context.Context, channel string, file bot.Attachment) (bot.AttachmentContent, error) {
 	platform, err := m.forChannel(channel)
 	if err != nil {
-		return protocol.ImageContent{}, err
+		return bot.AttachmentContent{}, err
 	}
-	reader, ok := platform.(bot.ImageReader)
+	reader, ok := platform.(bot.AttachmentReader)
 	if !ok {
-		return protocol.ImageContent{}, fmt.Errorf("slack: surface for channel %s cannot read attachments", channel)
+		return bot.AttachmentContent{}, fmt.Errorf("slack: surface for channel %s cannot read attachments", channel)
 	}
-	return reader.ReadImage(ctx, channel, file)
+	return reader.OpenAttachment(ctx, channel, file)
 }
 
 // Optional reporting and observation capabilities below are claimed by the mux

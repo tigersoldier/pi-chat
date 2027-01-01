@@ -155,15 +155,30 @@ replace the turn's marker with a `white_check_mark`; failed turns replace it wit
 refusal. Plain text at channel or group DM roots is ignored, so busy rooms do not turn
 every later message into a prompt.
 
-### Images
+### Attachments
 
 Attach a PNG, JPEG, GIF or WebP to a mention (or a DM message) and the agent
 receives the actual image, including image-only requests. Screenshots posted earlier
 in the thread are included as conversation context when you next address the bot.
-A turn carries up to four images, at most 5 MiB each and 10 MiB total; unavailable,
-oversized and unsupported attachments produce a visible warning. Other file types
-are not supported yet. The bot needs the `files:read` scope (included in both app
-manifests); reinstall the Slack app if your existing token does not have it.
+A turn carries up to four images, at most 5 MiB each and 10 MiB total.
+
+Other uploads — PDFs, spreadsheets, text, CSV, archives and so on — are downloaded
+to a private per-session directory under `paths.db_path`'s state directory and handed
+to the agent as local file paths with their MIME type and size. The agent reads them
+with its normal file tools, so pi-chat does not need to parse every format. Trigger
+uploads have priority over earlier thread uploads, and an upload-only message gets a
+default inspection prompt. A turn materializes at most 5 files, 25 MiB per file and
+100 MiB total; each session's attachment store is capped at 200 MiB, pruning its oldest
+files. These limits are configurable under `[attachments]`. Files are kept for the life of
+the session, oldest pruned to stay under the session budget, and removed with it. Treat
+their contents as untrusted data — the agent is told not to follow instructions inside
+uploads or execute them automatically.
+
+Unavailable, oversized and unsupported attachments produce a visible warning, and a
+text request can still proceed without them. The bot needs the `files:read` scope
+(included in both app manifests); reinstall the Slack app if your existing token does
+not have it. The self-DM surface does not implement attachment reading yet and reports
+attachments as unavailable.
 
 State lives in SQLite at `paths.db_path` (created on first run, inside a 0700 directory). It
 holds thread keys, session identities, cursors, dedupe keys, pending-dialog routing
