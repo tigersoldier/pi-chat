@@ -245,14 +245,22 @@ func TestTheInstructionExplainsTheTranscript(t *testing.T) {
 		"80 characters",
 		"private reasoning",
 	} {
-		if !strings.Contains(instructionText, want) {
+		if !strings.Contains(instructionFor(false), want) {
 			t.Errorf("the instruction no longer mentions %q", want)
+		}
+	}
+	if strings.Contains(instructionFor(false), "chat_send_file") {
+		t.Error("sessions without send_file capability must not be told to call chat_send_file")
+	}
+	for _, want := range []string{instructionMarker, "chat_send_file", "stages a snapshot"} {
+		if !strings.Contains(instructionFor(true), want) {
+			t.Errorf("the send_file instruction is missing %q", want)
 		}
 	}
 }
 
 func TestTheInstructionSpecifiesSlackMarkdownTextFormatting(t *testing.T) {
-	text := strings.Join(strings.Fields(instructionText), " ")
+	text := strings.Join(strings.Fields(instructionFor(false)), " ")
 	for _, want := range []string{"markdown_text", "standard Markdown, not Slack mrkdwn", "**bold**", "[label](URL)", "12,000 characters"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("the instruction does not specify %q", want)
@@ -261,7 +269,7 @@ func TestTheInstructionSpecifiesSlackMarkdownTextFormatting(t *testing.T) {
 }
 
 func TestTheInstructionVerifiesProjectContextBeforeEditing(t *testing.T) {
-	text := strings.Join(strings.Fields(instructionText), " ")
+	text := strings.Join(strings.Fields(instructionFor(false)), " ")
 	for _, want := range []string{
 		"Before editing, verify the requested project or component against the repository and worktree context available in this session.",
 		"Do not choose a repository from a plausible name alone.",

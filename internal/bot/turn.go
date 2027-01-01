@@ -203,6 +203,11 @@ func (th *thread) runTurn(ctx context.Context, m Message, r Renderer) error {
 	defer th.removePending(pending)
 
 	var st *turnState
+	defer func() {
+		if st != nil {
+			st.discardOutbound()
+		}
+	}()
 	held := false
 	waited := false
 	queuedReaction := false
@@ -521,7 +526,10 @@ func (th *thread) runTurn(ctx context.Context, m Message, r Renderer) error {
 		if failure := st.turnFailure(final != ""); failure != nil {
 			return failure
 		}
-		if final == "" || (final == before && !st.sawWork()) {
+		if final == "" && len(st.stagedOutboundFiles()) == 0 {
+			return errors.New("the agent produced no answer")
+		}
+		if final != "" && final == before && !st.sawWork() {
 			return errors.New("the agent produced no answer")
 		}
 
@@ -530,9 +538,14 @@ func (th *thread) runTurn(ctx context.Context, m Message, r Renderer) error {
 		if err := r.Finish(ctx, final); err != nil {
 			return publicError("the answer was produced, but the chat message could not be updated", err)
 		}
+		filesOK := th.finishOutboundFiles(ctx, st, final)
 		th.clearProgress(ctx)
 		th.touch()
-		th.b.completeRequest(ctx, m)
+		if filesOK {
+			th.b.completeRequest(ctx, m)
+		} else {
+			th.b.failRequest(ctx, m)
+		}
 		return nil
 	}
 }
@@ -562,6 +575,7 @@ func awaitSettledOrDone(ctx context.Context, client *gwclient.Client, st *turnSt
 func (th *thread) renderObservedTurn(st *turnState, client *gwclient.Client) {
 	th.turnMu.Lock()
 	defer th.finishTurn(st)
+	defer st.discardOutbound()
 	sessionPath := th.snapshot().SessionPath
 	defer func() {
 		if st.sessionDeleted() {
@@ -760,6 +774,7 @@ waitForCompletion:
 				delivered = true
 			}
 		} else {
+			th.finishOutboundFiles(terminalCtx, st, final)
 			delivered = true
 		}
 	}
@@ -945,6 +960,15 @@ type turnState struct {
 	bareSteer     bool
 	pendingSteers []steerDelivery
 	lastSteering  []string
+
+	// Outbound files staged by chat_send_file during this turn. outboundDir is
+	// created lazily and removed with the turn; upload happens only after the
+	// final answer is delivered.
+	outboundMu      sync.Mutex
+	outboundFiles   []OutboundFile
+	outboundSources []string
+	outboundDir     string
+	outboundClosed  bool
 
 	// firstTextCh wakes the renderer as soon as user-visible text arrives, so
 	// it can create a reply without showing an empty message during thinking.

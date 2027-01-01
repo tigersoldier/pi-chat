@@ -1,5 +1,7 @@
-// Package chattools brokers read-only chat-platform tool calls from the Pi
-// extension to pi-chat's durable session bindings and platform adapters.
+// Package chattools brokers chat-platform tool calls from the Pi extension to
+// pi-chat's durable session bindings and platform adapters. Read tools are
+// allowlisted Slack reads; the separately authorized send_file tool stages a
+// workspace file for the active turn without giving the extension credentials.
 package chattools
 
 import (
@@ -19,6 +21,7 @@ const (
 	ToolReadThread  = "chat_read_thread"
 	ToolReadMessage = "chat_read_message"
 	ToolGetUser     = "chat_get_user"
+	ToolSendFile    = "chat_send_file"
 )
 
 // ProviderKey selects an adapter and credential surface from the stored
@@ -30,8 +33,9 @@ type ProviderKey struct {
 }
 
 // Provider executes one allowlisted read operation against the bound app
-// installation. Implementations must validate platform references and return
-// sanitized, bounded text without logging its contents.
+// installation. Outbound file staging uses OutboundStager instead.
+// Implementations must validate platform references and return sanitized,
+// bounded text without logging its contents.
 type Provider interface {
 	Call(ctx context.Context, binding store.SessionToolBinding, tool string, arguments json.RawMessage) (ToolResult, error)
 }
@@ -65,9 +69,18 @@ func toolCapability(tool string) (string, bool) {
 		return "read_message", true
 	case ToolGetUser:
 		return "read_user", true
+	case ToolSendFile:
+		return "send_file", true
 	default:
 		return "", false
 	}
+}
+
+// OutboundStager validates and snapshots a file requested by the agent for a
+// later upload by the active turn. The broker resolves the session binding
+// before calling it; the Model never chooses the destination thread.
+type OutboundStager interface {
+	StageOutboundFile(ctx context.Context, binding store.SessionToolBinding, arguments json.RawMessage) (ToolResult, error)
 }
 
 func bindingAllows(binding store.SessionToolBinding, capability string) bool {

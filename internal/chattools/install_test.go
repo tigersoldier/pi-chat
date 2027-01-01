@@ -38,6 +38,26 @@ func TestInstallExtensionPinsSocketWithoutCredentials(t *testing.T) {
 	}
 }
 
+func TestInstallExtensionSelectsEnabledTools(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "extensions", "chat-tools.ts")
+	if err := InstallExtension(path, filepath.Join(t.TempDir(), "tools.sock"), ExtensionOptions{ReadTools: false, SendFile: true}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(got)
+	for _, want := range []string{"const ENABLE_READ_TOOLS = false;", "const ENABLE_SEND_FILE = true;", ToolSendFile} {
+		if !strings.Contains(text, want) {
+			t.Errorf("installed extension is missing %q", want)
+		}
+	}
+	if strings.Contains(text, "__PI_CHAT_") {
+		t.Errorf("installed extension still has unresolved markers")
+	}
+}
+
 func TestAppendExtensionIsIdempotent(t *testing.T) {
 	path := "/opt/pi-chat/chat-tools.ts"
 	for _, args := range [][]string{

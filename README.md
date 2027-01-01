@@ -180,6 +180,25 @@ text request can still proceed without them. The bot needs the `files:read` scop
 not have it. The self-DM surface does not implement attachment reading yet and reports
 attachments as unavailable.
 
+### Sending files back
+
+With optional `[outbound_files] enabled = true`, newly created app-surface sessions get a
+`chat_send_file` tool. When you ask the agent for a report, image, export or other file it
+created in the session, it calls `chat_send_file` to snapshot the file and stage it for the
+current reply. After the final answer is delivered, pi-chat uploads staged files into the
+same Slack thread through Slack's external upload flow (`files.getUploadURLExternal` →
+bytes → `files.completeUploadExternal`); the app needs the `files:write` scope. Images use
+the same path and render as Slack previews.
+
+Only regular files inside the session's workspace (or its inbound attachment store) can be
+staged; paths outside it, directories, symlinks escaping it, and sensitive patterns such as
+`.env`, `.git` or SSH keys are rejected. Files are snapshotted at tool-call time, so later
+edits do not change what is sent. Limits are configurable under `[outbound_files]`
+(defaults: 5 files, 25 MiB per file, 100 MiB per turn). Aborted or failed turns discard
+staging and upload nothing; an upload failure after the text answer is posted as a visible
+warning. Existing sessions need `@pi /new` to receive the tool, and the self-DM surface
+does not support outbound uploads yet.
+
 State lives in SQLite at `paths.db_path` (created on first run, inside a 0700 directory). It
 holds thread keys, session identities, cursors, dedupe keys, pending-dialog routing
 metadata, and chat-tool bindings — never transcripts, prompts, dialog contents, app

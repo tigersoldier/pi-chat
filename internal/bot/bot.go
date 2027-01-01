@@ -984,11 +984,32 @@ func (b *Bot) piArgs(project workspace.Project, surface string) []string {
 	if (b.cfg.Behavior.Approvals == "auto" || approvalsUndisplayable) && !slices.Contains(args, "--approve") {
 		args = append(args, "--approve")
 	}
-	if b.cfg.ChatTools.Enabled {
+	if b.sessionToolsEnabled(surface) {
 		args = chattools.AppendExtension(args, b.cfg.ChatTools.ExtensionPath)
 	}
 	args = append(args, b.work.PiArgs(project)...)
-	return appendSystemPrompt(args, instructionText)
+	return appendSystemPrompt(args, instructionFor(slices.Contains(b.sessionToolCapabilities(surface), "send_file")))
+}
+
+// sessionToolsEnabled reports whether a session on this surface needs the
+// shared chat-tools extension. Outbound file sending is only implemented on the
+// installed-app surface; the self-DM surface does not get a send capability.
+func (b *Bot) sessionToolsEnabled(surface string) bool {
+	return b.cfg.ChatTools.Enabled || (b.cfg.OutboundFiles.Enabled && surface != SurfaceSelfDM)
+}
+
+// sessionToolCapabilities lists the broker capabilities recorded for a new
+// session on this surface. Read-only chat tools and outbound files are
+// independent, so enabling one never grants the other.
+func (b *Bot) sessionToolCapabilities(surface string) []string {
+	var caps []string
+	if b.cfg.ChatTools.Enabled {
+		caps = append(caps, "read_thread", "read_message", "read_user")
+	}
+	if b.cfg.OutboundFiles.Enabled && surface != SurfaceSelfDM {
+		caps = append(caps, "send_file")
+	}
+	return caps
 }
 
 // SweepWorkspaces removes project directories that no thread accounts for, and

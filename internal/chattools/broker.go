@@ -37,6 +37,7 @@ type BrokerConfig struct {
 	MaxResultBytes int
 	Store          *store.Store
 	Providers      map[ProviderKey]Provider
+	Outbound       OutboundStager
 	Logger         *slog.Logger
 }
 
@@ -47,6 +48,7 @@ type Broker struct {
 	fileInfo  os.FileInfo
 	store     *store.Store
 	providers map[ProviderKey]Provider
+	outbound  OutboundStager
 	timeout   time.Duration
 	maxBytes  int
 	log       *slog.Logger
@@ -107,6 +109,7 @@ func Listen(cfg BrokerConfig) (*Broker, error) {
 		fileInfo:  fileInfo,
 		store:     cfg.Store,
 		providers: cloneProviders(cfg.Providers),
+		outbound:  cfg.Outbound,
 		timeout:   cfg.Timeout,
 		maxBytes:  cfg.MaxResultBytes,
 		log:       cfg.Logger,
@@ -276,17 +279,26 @@ func (b *Broker) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	key := ProviderKey{Provider: binding.Provider, Surface: binding.Surface, WorkspaceID: binding.WorkspaceID}
-	provider := b.providers[key]
-	if provider == nil {
-		b.writeToolError(w, req.CallID, req.Tool, "auth_scope", "The bound chat platform is unavailable.", "provider_unavailable", sessionHash)
-		return
-	}
 	if !b.limiter.allow(sessionHash, key, time.Now()) {
 		b.writeToolError(w, req.CallID, req.Tool, "rate_limited", "Chat tool rate limit reached; try again shortly.", "rate_limited", sessionHash)
 		return
 	}
 
-	result, err := provider.Call(callCtx, binding, req.Tool, bytes.Clone(req.Arguments))
+	var result ToolResult
+	if req.Tool == ToolSendFile {
+		if b.outbound == nil {
+			b.writeToolError(w, req.CallID, req.Tool, "unsupported_tool", "Outbound file sending is not enabled.", "unsupported_tool", sessionHash)
+			return
+		}
+		result, err = b.outbound.StageOutboundFile(callCtx, binding, bytes.Clone(req.Arguments))
+	} else {
+		provider := b.providers[key]
+		if provider == nil {
+			b.writeToolError(w, req.CallID, req.Tool, "auth_scope", "The bound chat platform is unavailable.", "provider_unavailable", sessionHash)
+			return
+		}
+		result, err = provider.Call(callCtx, binding, req.Tool, bytes.Clone(req.Arguments))
+	}
 	if err != nil {
 		code, message, class := publicError(err)
 		b.writeToolError(w, req.CallID, req.Tool, code, message, class, sessionHash)

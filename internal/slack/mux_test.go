@@ -53,12 +53,13 @@ type requestStartCall struct {
 
 type capablePlatform struct {
 	fakePlatform
-	acks       []bool
-	queued     []bot.Message
-	started    []requestStartCall
-	completed  []bot.Message
-	failed     []bot.Message
-	imageReads []string
+	acks            []bool
+	queued          []bot.Message
+	started         []requestStartCall
+	completed       []bot.Message
+	failed          []bot.Message
+	imageReads      []string
+	outboundUploads []string
 
 	refreshInterval time.Duration
 	recoveries      []string
@@ -116,6 +117,11 @@ func (c *capablePlatform) OpenAttachment(_ context.Context, channel string, file
 	c.imageReads = append(c.imageReads, channel+":"+file.ID)
 	img := protocol.NewImage([]byte(file.ID), "image/png")
 	return bot.AttachmentContent{MIMEType: img.MIMEType, Image: &img}, nil
+}
+
+func (c *capablePlatform) UploadOutboundFiles(_ context.Context, t bot.Thread, files []bot.OutboundFile) error {
+	c.outboundUploads = append(c.outboundUploads, t.Channel+":"+files[0].Name)
+	return nil
 }
 
 // TestMuxRoutesByChannel is the whole rule: the configured self-DM channel goes
@@ -214,6 +220,28 @@ func TestMuxRoutesImageReadsByChannel(t *testing.T) {
 	}
 	if len(app.imageReads) != 1 || app.imageReads[0] != "C9:app" {
 		t.Errorf("app image reads = %v, want [C9:app]", app.imageReads)
+	}
+}
+
+func TestMuxRoutesOutboundUploadsByChannel(t *testing.T) {
+	ctx := context.Background()
+	app := &capablePlatform{}
+	dm := &capablePlatform{}
+	mux := NewMultiPlatform(discardLogger(), app, map[string]bot.Platform{"D1": dm})
+	files := []bot.OutboundFile{{Name: "report.pdf"}}
+	if err := mux.UploadOutboundFiles(ctx, bot.Thread{Channel: "D1"}, files); err != nil {
+		t.Fatalf("upload in self-DM: %v", err)
+	}
+	if err := mux.UploadOutboundFiles(ctx, bot.Thread{Channel: "C9"}, files); err != nil {
+		t.Fatalf("upload in channel: %v", err)
+	}
+	if len(dm.outboundUploads) != 1 || dm.outboundUploads[0] != "D1:report.pdf" ||
+		len(app.outboundUploads) != 1 || app.outboundUploads[0] != "C9:report.pdf" {
+		t.Fatalf("routed uploads = dm:%v app:%v", dm.outboundUploads, app.outboundUploads)
+	}
+	plain := NewMultiPlatform(discardLogger(), &fakePlatform{}, nil)
+	if err := plain.UploadOutboundFiles(ctx, bot.Thread{Channel: "C9"}, files); err == nil {
+		t.Fatal("a surface without outbound upload support must fail")
 	}
 }
 

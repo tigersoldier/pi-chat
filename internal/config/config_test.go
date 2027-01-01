@@ -128,6 +128,29 @@ func TestAttachmentsConfigDefaultsAndOverrides(t *testing.T) {
 	}
 }
 
+func TestOutboundFilesConfigDefaultsAndValidation(t *testing.T) {
+	home(t)
+	cfg := Defaults()
+	if cfg.OutboundFiles != (OutboundFiles{MaxFiles: DefaultOutboundFiles, MaxFileMiB: DefaultOutboundFileMiB, MaxTurnMiB: DefaultOutboundTurnMiB}) {
+		t.Fatalf("outbound defaults = %+v", cfg.OutboundFiles)
+	}
+	path := writeConfig(t, "[outbound_files]\nenabled = true\nmax_files = 3\nmax_file_mib = 10\nmax_turn_mib = 20\n")
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.OutboundFiles != (OutboundFiles{Enabled: true, MaxFiles: 3, MaxFileMiB: 10, MaxTurnMiB: 20}) {
+		t.Fatalf("loaded outbound files = %+v", loaded.OutboundFiles)
+	}
+	if !loaded.SessionToolsEnabled() {
+		t.Fatal("outbound_files.enabled did not enable the session tools")
+	}
+	loaded.OutboundFiles.MaxTurnMiB = loaded.OutboundFiles.MaxFileMiB - 1
+	if err := loaded.Validate(); err == nil {
+		t.Fatal("outbound_files.max_turn_mib below max_file_mib was accepted")
+	}
+}
+
 func TestChatToolsConfigIsExpandedAndBounded(t *testing.T) {
 	dir := home(t)
 	path := writeConfig(t, strings.Join([]string{

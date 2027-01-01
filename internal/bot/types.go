@@ -146,6 +146,25 @@ type AttachmentReader interface {
 	OpenAttachment(ctx context.Context, channel string, file Attachment) (AttachmentContent, error)
 }
 
+// OutboundFile is a file snapshotted by the agent's chat_send_file tool for
+// upload when the active turn finishes. Path is pi-chat's private staging file;
+// Name is the display filename for Slack. Bytes leave the machine only through
+// the surface that owns the bound thread.
+type OutboundFile struct {
+	Path     string
+	Name     string
+	MIMEType string
+	Size     int64
+	SHA256   string
+	Caption  string
+}
+
+// OutboundUploader is implemented by platforms that can upload files to a
+// thread. The destination comes from the thread binding, never tool arguments.
+type OutboundUploader interface {
+	UploadOutboundFiles(ctx context.Context, t Thread, files []OutboundFile) error
+}
+
 // Command is one inbound command: a slash command at a channel or DM root, or
 // `@pi /<command>` inside a thread (DESIGN.md §5). A root command has no
 // Thread, and is therefore session-less.
