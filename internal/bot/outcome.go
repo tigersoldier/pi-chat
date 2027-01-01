@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/tigersoldier/pi-gateway/gwclient"
@@ -86,8 +87,8 @@ func (s *turnState) recordAgentEnd(ev gwclient.Event) {
 	}
 	var last assistantEnd
 	found := false
-	for i := len(end.Messages) - 1; i >= 0; i-- {
-		if message, ok := assistantEndFromJSON(end.Messages[i]); ok {
+	for _, raw := range slices.Backward(end.Messages) {
+		if message, ok := assistantEndFromJSON(raw); ok {
 			last, found = message, true
 			break
 		}

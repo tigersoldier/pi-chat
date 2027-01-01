@@ -1875,10 +1875,7 @@ func progressStepTitle(title string, count int, timeout time.Duration) string {
 	if suffix == "" {
 		return title
 	}
-	room := maxProgressTitleRunes - len([]rune(suffix))
-	if room < 1 {
-		room = 1
-	}
+	room := max(maxProgressTitleRunes-len([]rune(suffix)), 1)
 	runes := []rune(title)
 	if len(runes) > room {
 		if room > 1 {
@@ -2012,11 +2009,11 @@ func progressMarkerPrefix(text string) (only, incomplete bool) {
 		}
 		if strings.HasPrefix(text, progressMarkerOpen) {
 			rest := text[len(progressMarkerOpen):]
-			end := strings.Index(rest, progressMarkerClose)
-			if end < 0 {
+			_, after, ok := strings.Cut(rest, progressMarkerClose)
+			if !ok {
 				return false, true
 			}
-			text = rest[end+len(progressMarkerClose):]
+			text = after
 			continue
 		}
 		if progressMarkerPrefixSuffixLen(text, progressMarkerOpen) == len(text) {
@@ -2177,14 +2174,14 @@ func consumeLeadingProgressMarkers(text string) (titles []string, rest string, c
 			return titles, rest, consumed
 		}
 		afterOpen := trimmed[len(progressMarkerOpen):]
-		end := strings.Index(afterOpen, progressMarkerClose)
-		if end < 0 {
+		before, after, ok := strings.Cut(afterOpen, progressMarkerClose)
+		if !ok {
 			return titles, trimmed, consumed
 		}
-		if title := progressMarkerTitle(afterOpen[:end]); title != "" {
+		if title := progressMarkerTitle(before); title != "" {
 			titles = append(titles, title)
 		}
-		rest = afterOpen[end+len(progressMarkerClose):]
+		rest = after
 		consumed = true
 	}
 }
@@ -2212,14 +2209,14 @@ func markerOnlyTitles(text string) (titles []string, ok bool) {
 			return nil, false
 		}
 		rest := text[len(progressMarkerOpen):]
-		end := strings.Index(rest, progressMarkerClose)
-		if end < 0 {
+		before, after, ok := strings.Cut(rest, progressMarkerClose)
+		if !ok {
 			return nil, false
 		}
-		if title := progressMarkerTitle(rest[:end]); title != "" {
+		if title := progressMarkerTitle(before); title != "" {
 			titles = append(titles, title)
 		}
-		text = rest[end+len(progressMarkerClose):]
+		text = after
 	}
 }
 
@@ -2293,12 +2290,12 @@ func completeTrailingMarkerLine(line string) (titles []string, ok bool) {
 			return nil, false
 		}
 		rest := trimmed[len(progressMarkerOpen):]
-		end := strings.Index(rest, progressMarkerClose)
-		if end < 0 {
+		before, after, ok := strings.Cut(rest, progressMarkerClose)
+		if !ok {
 			return nil, false
 		}
-		titles = append(titles, progressMarkerTitle(rest[:end]))
-		trimmed = strings.TrimSpace(rest[end+len(progressMarkerClose):])
+		titles = append(titles, progressMarkerTitle(before))
+		trimmed = strings.TrimSpace(after)
 	}
 	return titles, len(titles) > 0
 }
@@ -2345,8 +2342,8 @@ func consumeTrailingProgressMarkers(text string) (titles []string, rest string, 
 		}
 		break
 	}
-	for j := len(groups) - 1; j >= 0; j-- {
-		for _, title := range groups[j] {
+	for _, group := range slices.Backward(groups) {
+		for _, title := range group {
 			if title != "" {
 				titles = append(titles, title)
 			}
@@ -2403,11 +2400,11 @@ func trailingMarkerCandidateLine(line string) bool {
 	for trimmed != "" {
 		if strings.HasPrefix(trimmed, progressMarkerOpen) {
 			rest := trimmed[len(progressMarkerOpen):]
-			end := strings.Index(rest, progressMarkerClose)
-			if end < 0 {
+			_, after, ok := strings.Cut(rest, progressMarkerClose)
+			if !ok {
 				return len([]rune(rest)) <= maxProgressTitleRunes+2
 			}
-			trimmed = strings.TrimSpace(rest[end+len(progressMarkerClose):])
+			trimmed = strings.TrimSpace(after)
 			continue
 		}
 		return progressMarkerPrefixSuffixLen(trimmed, progressMarkerOpen) == len(trimmed)

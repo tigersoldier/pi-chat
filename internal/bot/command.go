@@ -686,15 +686,15 @@ func (b *Bot) cancelDelete(ctx context.Context, a Action) {
 func deleteAnswer(row store.ThreadRow, report deleteReport) string {
 	var b strings.Builder
 	if report.AlreadyGone {
-		b.WriteString(fmt.Sprintf("*Deleted.* The gateway had already forgotten `%s`, so I removed what was left.",
-			row.SessionName))
+		fmt.Fprintf(&b, "*Deleted.* The gateway had already forgotten `%s`, so I removed what was left.",
+			row.SessionName)
 	} else {
-		b.WriteString(fmt.Sprintf("*Deleted* `%s`.", row.SessionName))
+		fmt.Fprintf(&b, "*Deleted* `%s`.", row.SessionName)
 	}
 	if n := len(report.Cleanup.RemovedWorktrees); n > 0 {
-		b.WriteString(fmt.Sprintf(" Removed %s and pruned %s.",
+		fmt.Fprintf(&b, " Removed %s and pruned %s.",
 			plural(n, "worktree", "worktrees"),
-			plural(len(report.Cleanup.PrunedBranches), "branch", "branches")))
+			plural(len(report.Cleanup.PrunedBranches), "branch", "branches"))
 	}
 	if report.Cleanup.RemovedDir {
 		b.WriteString(" Its project directory was empty and is gone.")
@@ -982,10 +982,10 @@ func (b *Bot) statusThread(ctx context.Context, r request) error {
 		lines = append(lines, fmt.Sprintf("id `%s`", row.SessionID))
 	}
 	lines = append(lines, fmt.Sprintf("worktree `%s`", row.Cwd))
-	switch {
-	case row.State == store.StateWarm:
+	switch row.State {
+	case store.StateWarm:
 		lines = append(lines, "state: warm (pi is running for this thread)")
-	case row.State == store.StateDeleted:
+	case store.StateDeleted:
 		lines = append(lines, "state: deleted")
 	default:
 		lines = append(lines, "state: cold (the next message reopens it)")
@@ -1644,10 +1644,7 @@ func sessionLabel(row gwclient.SessionRow) string {
 		// using it from a terminal.
 		suffix += " · live"
 	}
-	budget := 70 - utf8.RuneCountInString(suffix)
-	if budget < 12 {
-		budget = 12
-	}
+	budget := max(70-utf8.RuneCountInString(suffix), 12)
 	return truncateText(sessionTitle(row), budget) + suffix
 }
 
@@ -1679,22 +1676,22 @@ func firstSentence(title string) string {
 		if !strings.HasPrefix(text, "<") {
 			break
 		}
-		gt := strings.Index(text, ">")
-		if gt < 0 {
+		before, _, ok := strings.Cut(text[1:], ">")
+		if !ok {
 			break
 		}
-		fields := strings.Fields(text[1:gt])
+		fields := strings.Fields(before)
 		if len(fields) == 0 {
 			break
 		}
 		closing := "</" + strings.TrimSuffix(fields[0], "/") + ">"
-		end := strings.Index(text, closing)
-		if end < 0 {
+		_, after, ok := strings.Cut(text, closing)
+		if !ok {
 			break
 		}
-		title = text[end+len(closing):]
+		title = after
 	}
-	for _, line := range strings.Split(title, "\n") {
+	for line := range strings.SplitSeq(title, "\n") {
 		if line = strings.Join(strings.Fields(line), " "); line != "" {
 			return line
 		}

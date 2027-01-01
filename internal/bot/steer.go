@@ -3,6 +3,7 @@ package bot
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/tigersoldier/pi-gateway/gwclient"
@@ -221,13 +222,7 @@ func (s *turnState) recordSteer(m Message, text string, handled bool) {
 	if handled {
 		return
 	}
-	seen := false
-	for _, queued := range s.lastSteering {
-		if queued == text {
-			seen = true
-			break
-		}
-	}
+	seen := slices.Contains(s.lastSteering, text)
 	s.pendingSteers = append(s.pendingSteers, steerDelivery{m: m, text: text, seenQueued: seen})
 }
 
