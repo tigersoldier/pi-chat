@@ -542,7 +542,7 @@ steer, and any change to the gateway or the Slack manifest.
 |---|---|---|
 | `/pi help`, `@pi /help` | root / thread | usage + current thread state |
 | `/pi status` | root | bot status |
-| `@pi /status` | thread | session id, cwd, model, warm/cold, queue, last activity |
+| `@pi /status` | thread | session id, cwd, model, thinking, session cost, context usage, warm/cold, last activity |
 | `/pi resume` | root | list outside sessions to adopt; pick with buttons |
 | `@pi /resume` | thread | list this thread's retired sessions and restore one here |
 | `@pi /new [<text>]` | thread | retire this thread's session and start a fresh one; `<text>`, when given, is its first prompt. The old session stays resumable with `@pi /resume` |
@@ -574,6 +574,8 @@ only way to replace an ephemeral message), and `chat.postEphemeral` otherwise.
 
 `@pi /help` lists pi's own commands (skills, templates, extensions) only when the thread is
 already warm: a help request must not dial, create or wake a session to answer itself.
+`@pi /status` likewise reads model, thinking, cost and context usage from pi only for an
+already warm thread; a cold session is reported from its stored row without being woken.
 
 ---
 
